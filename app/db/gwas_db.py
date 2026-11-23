@@ -1,7 +1,7 @@
 from typing import Any, List, Optional
 import duckdb
 from loguru import logger
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import retry, stop_after_delay, wait_random_exponential
 import json
 import threading
 from app.config import get_settings
@@ -21,12 +21,23 @@ settings = get_settings()
 # not attached and both try to attach it, failing with 'database with name "studies_db" already exists'.
 _attach_lock = threading.Lock()
 
+INSERT_CHUNK_SIZE = 1000
+
+
+def _log_and_raise_connect_failure(retry_state):
+    error = retry_state.outcome.exception()
+    logger.error(f"Failed to connect to DuckDB after {retry_state.attempt_number} attempts: {error}")
+    raise error
+
 
 class GwasDBClient:
+    # Another process (e.g. the other uvicorn worker) holding a write connection makes DuckDB refuse this one
+    # until it closes, usually within milliseconds to seconds, so retry quickly with jitter.
+    # Individual failed attempts only log a warning; the error (reported to Sentry) is logged once retries run out.
     @retry(
-        stop=stop_after_attempt(10),
-        wait=wait_exponential(multiplier=1, min=4, max=20),
-        reraise=True,
+        stop=stop_after_delay(60),
+        wait=wait_random_exponential(multiplier=0.1, max=2),
+        retry_error_callback=_log_and_raise_connect_failure,
     )
     def connect(self, read_only: bool = False) -> duckdb.DuckDBPyConnection:
         """Connect to DuckDB with retries.
@@ -47,8 +58,25 @@ class GwasDBClient:
             conn.execute("SELECT 1").fetchone()
             return conn
         except Exception as e:
-            logger.error(f"Failed to connect to DuckDB: {e}")
+            logger.warning(f"Failed to connect to DuckDB, may retry: {e}")
             raise
+
+    @staticmethod
+    def _insert_models(conn, table: str, fields: list[str], models: list, returning: bool = False) -> list:
+        """Insert models in multi-row VALUES chunks. One statement per row is autocommitted individually and
+        is far slower, which keeps the write lock on the file held (blocking other workers) for much longer."""
+        fields_str = ", ".join(fields)
+        row_placeholders = "(" + ", ".join(["?" for _ in fields]) + ")"
+        results = []
+        for start in range(0, len(models), INSERT_CHUNK_SIZE):
+            chunk = models[start : start + INSERT_CHUNK_SIZE]
+            values = [getattr(model, field) for model in chunk for field in fields]
+            query = f"INSERT INTO {table} ({fields_str}) VALUES {', '.join([row_placeholders] * len(chunk))}"
+            if returning:
+                results.extend(conn.execute(query + " RETURNING *", values).fetchall())
+            else:
+                conn.execute(query, values)
+        return results
 
     @log_performance
     def get_gwases(self):
@@ -338,18 +366,7 @@ class GwasDBClient:
         conn = self.connect()
         try:
             assoc_fields = list(UploadAssociation.model_fields.keys())
-            assoc_fields_str = ", ".join(assoc_fields)
-            assoc_placeholders = ", ".join(["?" for _ in assoc_fields])
-
-            for assoc in associations:
-                values = [getattr(assoc, field) for field in assoc_fields]
-                conn.execute(
-                    f"""
-                    INSERT INTO associations ({assoc_fields_str})
-                    VALUES ({assoc_placeholders})
-                """,
-                    values,
-                )
+            self._insert_models(conn, "associations", assoc_fields, associations)
             conn.commit()
         finally:
             conn.close()
@@ -457,23 +474,10 @@ class GwasDBClient:
     @log_performance
     def populate_study_extractions(self, study_extractions: List[UploadStudyExtraction]):
         conn = self.connect()
-        results = []
         try:
             study_fields = list(UploadStudyExtraction.model_fields.keys())
             study_fields.remove("id")
-            study_fields_str = ", ".join(study_fields)
-            study_placeholders = ", ".join(["?" for _ in study_fields])
-            for study in study_extractions:
-                values = [getattr(study, field) for field in study_fields]
-                result = conn.execute(
-                    f"""
-                    INSERT INTO study_extractions ({study_fields_str})
-                    VALUES ({study_placeholders})
-                    RETURNING *
-                """,
-                    values,
-                ).fetchone()
-                results.append(result)
+            results = self._insert_models(conn, "study_extractions", study_fields, study_extractions, returning=True)
             conn.commit()
         finally:
             conn.close()
@@ -484,18 +488,7 @@ class GwasDBClient:
         conn = self.connect()
         try:
             coloc_fields = list(UploadColocGroup.model_fields.keys())
-            coloc_fields_str = ", ".join(coloc_fields)
-            coloc_placeholders = ", ".join(["?" for _ in coloc_fields])
-
-            for coloc in colocs:
-                values = [getattr(coloc, field) for field in coloc_fields]
-                conn.execute(
-                    f"""
-                    INSERT INTO coloc_groups ({coloc_fields_str})
-                    VALUES ({coloc_placeholders})
-                """,
-                    values,
-                )
+            self._insert_models(conn, "coloc_groups", coloc_fields, colocs)
             conn.commit()
         finally:
             conn.close()
@@ -505,18 +498,7 @@ class GwasDBClient:
         conn = self.connect()
         try:
             coloc_pair_fields = list(UploadColocPair.model_fields.keys())
-            coloc_pair_fields_str = ", ".join(coloc_pair_fields)
-            coloc_pair_placeholders = ", ".join(["?" for _ in coloc_pair_fields])
-
-            for coloc_pair in coloc_pairs:
-                values = [getattr(coloc_pair, field) for field in coloc_pair_fields]
-                conn.execute(
-                    f"""
-                    INSERT INTO coloc_pairs ({coloc_pair_fields_str})
-                    VALUES ({coloc_pair_placeholders})
-                """,
-                    values,
-                )
+            self._insert_models(conn, "coloc_pairs", coloc_pair_fields, coloc_pairs)
             conn.commit()
         finally:
             conn.close()

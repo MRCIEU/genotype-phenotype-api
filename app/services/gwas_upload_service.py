@@ -184,26 +184,32 @@ class GwasUploadService:
 
         if update_gwas_request.associations:
             upload_associations = []
+            # Many associations share a study_name, so resolve each one once: the lookup below would otherwise
+            # query the studies DB and open a new gwas_upload.db connection (which can fail on a lock) per association
+            study_ids_by_study_name = {}
             for assoc in update_gwas_request.associations:
                 snp = snp_map.get(assoc.snp)
                 if snp is None:
                     raise ValueError(f"SNP not found for SNP: {assoc.snp}")
                 # existing_study_id = studies.db study id (when association is from a published study)
                 # study_id = gwas_upload_id (when association is from current gwas or another gwas upload)
-                existing_study_id = self.studies_db.get_study_id_by_study_name(assoc.study_name)
-                study_id = None
-                if existing_study_id is not None:
-                    pass  # Association from studies.db - use existing_study_id
-                elif assoc.study_name == gwas.guid:
-                    study_id = gwas.id  # Association from current gwas upload
-                else:
-                    # Check if study_name is another gwas upload (compare_with)
-                    other_gwas_row = self.gwas_upload_db.get_gwas_by_guid(assoc.study_name)
-                    if other_gwas_row is not None:
-                        other_gwas = convert_duckdb_to_pydantic_model(GwasUpload, other_gwas_row)
-                        study_id = other_gwas.id  # Association from another gwas upload
+                if assoc.study_name not in study_ids_by_study_name:
+                    existing_study_id = self.studies_db.get_study_id_by_study_name(assoc.study_name)
+                    study_id = None
+                    if existing_study_id is not None:
+                        pass  # Association from studies.db - use existing_study_id
+                    elif assoc.study_name == gwas.guid:
+                        study_id = gwas.id  # Association from current gwas upload
                     else:
-                        raise ValueError(f"Study not found for study name: {assoc.study_name}")
+                        # Check if study_name is another gwas upload (compare_with)
+                        other_gwas_row = self.gwas_upload_db.get_gwas_by_guid(assoc.study_name)
+                        if other_gwas_row is not None:
+                            other_gwas = convert_duckdb_to_pydantic_model(GwasUpload, other_gwas_row)
+                            study_id = other_gwas.id  # Association from another gwas upload
+                        else:
+                            raise ValueError(f"Study not found for study name: {assoc.study_name}")
+                    study_ids_by_study_name[assoc.study_name] = (existing_study_id, study_id)
+                existing_study_id, study_id = study_ids_by_study_name[assoc.study_name]
                 upload_associations.append(
                     UploadAssociation(
                         gwas_upload_id=gwas.id,

@@ -38,6 +38,8 @@ router = APIRouter()
 
 logger = get_logger(__name__)
 
+MAX_PROCESSING_UPLOADS_PER_USER = 5
+
 
 @router.post(
     "",
@@ -60,10 +62,13 @@ async def upload_gwas(request: Request, request_body_str: str = Form(..., alias=
             request_body = ProcessGwasRequest.model_validate(request_body_str)
             processing_guids = redis.get_processing_guids_for_user(request_body.email)
 
-            if processing_guids:
+            if len(processing_guids) >= MAX_PROCESSING_UPLOADS_PER_USER:
                 raise HTTPException(
-                    status_code=429,
-                    detail=f"You already have an upload processing (GUIDs: {', '.join(processing_guids)}). Please wait until it finishes.",
+                    status_code=409,
+                    detail=(
+                        f"You already have {len(processing_guids)} uploads processing "
+                        f"(GUIDs: {', '.join(processing_guids)}). Please wait until one finishes."
+                    ),
                 )
 
             if request_body.compare_with_upload_guids:
