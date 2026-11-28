@@ -206,9 +206,7 @@ async def rerun_gwas(request: Request, guid: str = Path(..., description="GUID o
             try:
                 study_metadata = json.loads(oci_service.get_file(metadata_object_name))
             except Exception:
-                raise HTTPException(
-                    status_code=404, detail=f"study_metadata.json not found for GWAS with GUID {guid}"
-                )
+                raise HTTPException(status_code=404, detail=f"study_metadata.json not found for GWAS with GUID {guid}")
 
             raw_file_location = study_metadata.get("file_location")
             if not raw_file_location:
@@ -219,7 +217,18 @@ async def rerun_gwas(request: Request, guid: str = Path(..., description="GUID o
 
             filename = os.path.basename(raw_file_location)
             file_location = f"gwas_upload/{guid}/{filename}"
-            redis_client.add_gwas_to_queue(file_location, json.loads(gwas.upload_metadata))
+            upload_metadata = json.loads(gwas.upload_metadata)
+            # Include uploads that were compared with this one, so re-running it doesn't drop their results
+            expanded_guids, processing_guids = GwasUploadService().expand_compare_with_upload_guids(
+                upload_metadata.get("compare_with_upload_guids") or [], own_guid=guid
+            )
+            if processing_guids:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Uploads linked to this one are still processing: {', '.join(processing_guids)}",
+                )
+            upload_metadata["compare_with_upload_guids"] = expanded_guids
+            redis_client.add_gwas_to_queue(file_location, upload_metadata)
 
             return {"message": f"Successfully rerun GWAS upload with GUID {guid}"}
         except HTTPException as e:

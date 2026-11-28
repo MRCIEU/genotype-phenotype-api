@@ -564,6 +564,20 @@ class UpdateGwasRequest(BaseModel):
     coloc_groups: Optional[List[UpdateGwasColocGroup]] = None
     study_extractions: Optional[List[UpdateGwasStudyExtraction]] = None
     associations: Optional[List[UpdateGwasAssociation]] = None
+    compare_updates: Optional[List[UpdateGwasCompareUpdate]] = None
+
+
+class UpdateGwasCompareUpdate(BaseModel):
+    """
+    The results of a compared-with upload (`guid`) in the LD blocks this run covered, which replace what it has stored
+    for those blocks. Same columns as the top-level coloc_pairs, coloc_groups and associations.
+    """
+
+    guid: str
+    ld_blocks: List[str] = []
+    coloc_pairs: Optional[List[UpdateGwasColocPair]] = None
+    coloc_groups: Optional[List[UpdateGwasColocGroup]] = None
+    associations: Optional[List[UpdateGwasAssociation]] = None
 
 
 class UpdateGwasColocPair(BaseModel):
