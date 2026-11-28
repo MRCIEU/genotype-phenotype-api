@@ -6,6 +6,7 @@ with in the LD blocks its run covered, so that both sides of a comparison show t
 from os import system
 import json
 import pytest
+from loguru import logger
 from fastapi.testclient import TestClient
 from app.main import app
 from app.db.gwas_db import GwasDBClient
@@ -117,8 +118,8 @@ def coloc_pair(unique_study_id_a, unique_study_id_b, ld_block):
     }
 
 
-def association(study_name, snp):
-    return {"study_name": study_name, "snp": snp, "beta": 0.1, "se": 0.02, "p": 1e-10, "eaf": 0.4, "imputed": False}
+def association(study_name, snp, beta=0.1):
+    return {"study_name": study_name, "snp": snp, "beta": beta, "se": 0.02, "p": 1e-10, "eaf": 0.4, "imputed": False}
 
 
 def put_success(guid, payload):
@@ -324,10 +325,12 @@ def test_compare_update_with_empty_block_removes_old_groups(first_guid, second_g
     )
 
 
-def test_compare_update_for_unknown_or_unfinished_upload_is_skipped(request_data, mock_redis, first_guid):
+def test_compare_update_for_unknown_or_unfinished_upload_is_skipped_and_logged(request_data, mock_redis, first_guid):
     unfinished_guid, _ = upload(request_data, mock_redis)
     guid, _ = upload(request_data, mock_redis)
     first_before = snapshot(get_upload(first_guid).id)
+    warnings = []
+    sink_id = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
 
     response = put_success(
         guid,
@@ -344,8 +347,12 @@ def test_compare_update_for_unknown_or_unfinished_upload_is_skipped(request_data
         },
     )
 
+    logger.remove(sink_id)
     assert response.status_code == 200, response.json()
     assert response.json()["status"] == GwasStatus.COMPLETED.value
+    for skipped_guid in ("no-such-upload", unfinished_guid):
+        assert any(f"Skipping compare_update for {skipped_guid}" in warning for warning in warnings)
+    assert not any(f"Skipping compare_update for {first_guid}" in warning for warning in warnings)
     assert get_upload(unfinished_guid).status == GwasStatus.PROCESSING
     assert snapshot(get_upload(unfinished_guid).id) == EMPTY_SNAPSHOT
     assert snapshot(get_upload(first_guid).id) == first_before
@@ -426,3 +433,315 @@ def test_delete_upload_removes_references_to_it(request_data, mock_redis, mock_o
     # A deleted upload is no longer linked to anything
     _, compare_with_upload_guids = upload(request_data, mock_redis, [first_guid])
     assert second_guid not in compare_with_upload_guids
+
+
+# --- Further cases. Each uses uploads of its own, so none of them depend on the tests above ---
+
+
+def completed_upload(request_data, mock_redis, compare_with_upload_guids=None):
+    """An upload with no results of its own that is completed, as the worker leaves it. Returns its guid."""
+    guid, _ = upload(request_data, mock_redis, compare_with_upload_guids)
+    assert put_success(guid, {"study_extractions": [], "coloc_groups": [], "coloc_pairs": []}).status_code == 200
+    return guid
+
+
+def completed_pair(request_data, mock_redis, second_payload=None):
+    """A first upload with results in blocks A and B, and a second one compared with it. Returns both guids."""
+    first = upload(request_data, mock_redis)[0]
+    assert put_success(first, first_upload_payload(first)).status_code == 200
+    second = upload(request_data, mock_redis, [first])[0]
+    payload = second_payload(second, first) if second_payload else second_upload_payload(second, first)
+    response = put_success(second, payload)
+    assert response.status_code == 200, response.json()
+    return first, second
+
+
+def assert_no_dangling_references():
+    """Nothing stored points at a study extraction that doesn't exist, or at an upload that was deleted."""
+    conn = GwasDBClient().connect(read_only=True)
+    try:
+        dangling = conn.execute(
+            """
+            SELECT 'coloc_groups' FROM coloc_groups cg WHERE upload_study_extraction_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM study_extractions se WHERE se.id = cg.upload_study_extraction_id)
+            UNION ALL SELECT 'coloc_pairs a' FROM coloc_pairs cp WHERE upload_study_extraction_a_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM study_extractions se WHERE se.id = cp.upload_study_extraction_a_id)
+            UNION ALL SELECT 'coloc_pairs b' FROM coloc_pairs cp WHERE upload_study_extraction_b_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM study_extractions se WHERE se.id = cp.upload_study_extraction_b_id)
+            UNION ALL SELECT 'associations' FROM associations
+              WHERE study_id IN (SELECT id FROM gwas_upload WHERE status = 'deleted')
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    assert dangling == []
+
+
+# POST: validating and expanding the compare list
+
+
+def test_upload_without_compare_list_is_queued_without_one(request_data, mock_redis):
+    guid, compare_with_upload_guids = upload(request_data, mock_redis)
+
+    assert compare_with_upload_guids is None
+    assert json.loads(get_upload(guid).upload_metadata)["compare_with_upload_guids"] is None
+
+
+def test_compare_with_unknown_upload_is_rejected(request_data, mock_redis):
+    response = upload(request_data, mock_redis, ["no-such-upload"], expected_status=400)
+
+    assert "no-such-upload" in response.json()["detail"]
+    mock_redis.lpush.assert_not_called()
+
+
+def test_compare_with_requested_upload_that_is_not_completed_is_rejected(request_data, mock_redis):
+    processing_guid, _ = upload(request_data, mock_redis)
+
+    response = upload(request_data, mock_redis, [processing_guid], expected_status=400)
+
+    assert f"{processing_guid} (not completed)" in response.json()["detail"]
+    mock_redis.lpush.assert_not_called()
+    fail_upload(processing_guid)
+
+
+def test_compare_with_more_than_ten_uploads_is_rejected(request_data, mock_redis):
+    response = upload(request_data, mock_redis, [f"guid-{i}" for i in range(11)], expected_status=400)
+
+    assert "up to 10" in response.json()["detail"]
+    mock_redis.lpush.assert_not_called()
+
+
+def test_compare_list_follows_links_transitively_and_in_both_directions(request_data, mock_redis):
+    first = completed_upload(request_data, mock_redis)
+    second = completed_upload(request_data, mock_redis, [first])
+    third = completed_upload(request_data, mock_redis, [second])
+    unrelated = completed_upload(request_data, mock_redis)
+    service = GwasUploadService()
+
+    # third was compared with second, which was compared with first, so whichever one is requested gets all three
+    for requested in (first, second, third):
+        completed, processing = service.expand_compare_with_upload_guids([requested])
+        assert sorted(completed) == sorted([first, second, third])
+        assert completed[0] == requested, "the requested upload comes first"
+        assert processing == []
+    assert unrelated not in service.expand_compare_with_upload_guids([first])[0]
+
+    _, queued_compare_list = upload(request_data, mock_redis, [first])
+    assert sorted(queued_compare_list) == sorted([first, second, third])
+    assert len(queued_compare_list) == len(set(queued_compare_list)), "each upload is listed once"
+
+
+def test_failed_and_deleted_uploads_are_not_linked(request_data, mock_redis, mock_oci_service):
+    first = completed_upload(request_data, mock_redis)
+    failed = upload(request_data, mock_redis, [first])[0]
+    fail_upload(failed)
+    deleted = completed_upload(request_data, mock_redis, [first])
+    assert client.request("DELETE", f"/v1/gwas/{deleted}", json={"email": request_data["email"]}).status_code == 200
+
+    assert GwasUploadService().expand_compare_with_upload_guids([first]) == ([first], [])
+
+
+def test_upload_is_not_blocked_by_an_unlinked_upload_in_flight(request_data, mock_redis):
+    first = completed_upload(request_data, mock_redis)
+    in_flight = upload(request_data, mock_redis)[0]
+
+    _, compare_with_upload_guids = upload(request_data, mock_redis, [first])
+
+    assert compare_with_upload_guids == [first]
+    fail_upload(in_flight)
+
+
+def test_rerun_queues_the_upload_with_everything_linked_to_it(request_data, mock_redis, mock_oci_service, mocker):
+    first = completed_upload(request_data, mock_redis)
+    second = completed_upload(request_data, mock_redis, [first])
+    mock_internal_redis = mocker.patch("app.api.v1.endpoints.internal.RedisClient").return_value
+    mocker.patch("app.api.v1.endpoints.internal.OCIService", return_value=mock_oci_service)
+    mocker.patch.object(
+        mock_oci_service, "get_file", return_value=json.dumps({"file_location": "/data/gwas.tsv.gz"}).encode()
+    )
+
+    # The first upload was never compared with anything itself, but the second one was compared with it
+    assert client.post(f"/v1/internal/gwas/{first}/rerun").status_code == 200
+    queued_metadata = mock_internal_redis.add_gwas_to_queue.call_args.args[1]
+    assert queued_metadata["compare_with_upload_guids"] == [second]
+
+    assert client.post(f"/v1/internal/gwas/{second}/rerun").status_code == 200
+    queued_metadata = mock_internal_redis.add_gwas_to_queue.call_args.args[1]
+    assert queued_metadata["compare_with_upload_guids"] == [first]
+
+
+def test_rerun_is_refused_while_a_linked_upload_is_processing(request_data, mock_redis, mock_oci_service, mocker):
+    first = completed_upload(request_data, mock_redis)
+    in_flight = upload(request_data, mock_redis, [first])[0]
+    mock_internal_redis = mocker.patch("app.api.v1.endpoints.internal.RedisClient").return_value
+    mocker.patch("app.api.v1.endpoints.internal.OCIService", return_value=mock_oci_service)
+    mocker.patch.object(
+        mock_oci_service, "get_file", return_value=json.dumps({"file_location": "/data/gwas.tsv.gz"}).encode()
+    )
+
+    response = client.post(f"/v1/internal/gwas/{first}/rerun")
+
+    assert response.status_code == 409
+    assert in_flight in response.json()["detail"]
+    mock_internal_redis.add_gwas_to_queue.assert_not_called()
+    fail_upload(in_flight)
+
+
+# PUT: applying the compare updates
+
+
+def third_upload_payload(guid, first_guid, second_guid):
+    """Results for an upload compared with both of two uploads that were already compared with each other."""
+    first_a, second_a, third_a = (f"{g}_{BLOCK_A}_1" for g in (first_guid, second_guid, guid))
+    members = {first_a: first_guid, second_a: second_guid, third_a: guid}
+
+    def view_of(owner_extraction, owner_guid):
+        others = [extraction_id for extraction_id in members if extraction_id != owner_extraction]
+        return {
+            "coloc_groups": [coloc_group(1, e, SNP_A, BLOCK_A) for e in [owner_extraction, *others, EXISTING_A]],
+            "coloc_pairs": [coloc_pair(owner_extraction, e, BLOCK_A) for e in [*others, EXISTING_A_PAIR]],
+            "associations": [association(g, SNP_A) for g in members.values()],
+        }
+
+    return {
+        "study_extractions": [extraction(guid, BLOCK_A, SNP_A)],
+        **view_of(third_a, guid),
+        "compare_updates": [
+            {"guid": first_guid, "ld_blocks": [BLOCK_A], **view_of(first_a, first_guid)},
+            {"guid": second_guid, "ld_blocks": [BLOCK_A], **view_of(second_a, second_guid)},
+        ],
+    }
+
+
+def test_all_uploads_agree_in_shared_blocks_after_a_third_is_compared_with_both(request_data, mock_redis):
+    first, second = completed_pair(request_data, mock_redis)
+    third, queued_compare_list = upload(request_data, mock_redis, [first])
+    assert sorted(queued_compare_list) == sorted([first, second])
+
+    response = put_success(third, third_upload_payload(third, first, second))
+
+    assert response.status_code == 200, response.json()
+    uploads = [get_upload(guid) for guid in (first, second, third)]
+    members_in_block_a = [list(group_members(u.id, BLOCK_A).values()) for u in uploads]
+    everyone = {f"{guid}_{BLOCK_A}_1" for guid in (first, second, third)}
+    assert all(len(groups) == 1 and everyone < groups[0] for groups in members_in_block_a)
+    assert members_in_block_a[0] == members_in_block_a[1] == members_in_block_a[2]
+    # The first upload's group in block B was not part of the run
+    assert list(group_members(uploads[0].id, BLOCK_B)) == [2]
+    assert_no_dangling_references()
+
+
+def test_incoming_groups_are_renumbered_past_the_groups_the_upload_keeps(request_data, mock_redis):
+    def second_payload(guid, first_guid):
+        first_a, second_a = f"{first_guid}_{BLOCK_A}_1", f"{guid}_{BLOCK_A}_1"
+        payload = second_upload_payload(guid, first_guid)
+        # Two groups in block A, with ids 1 and 2 as the worker numbers them
+        payload["compare_updates"][0]["coloc_groups"] = [
+            coloc_group(1, first_a, SNP_A, BLOCK_A),
+            coloc_group(1, EXISTING_A, SNP_A, BLOCK_A),
+            coloc_group(2, second_a, SNP_A, BLOCK_A),
+        ]
+        payload["compare_updates"][0]["coloc_pairs"] = []
+        return payload
+
+    first, second = completed_pair(request_data, mock_redis, second_payload)
+
+    # The first upload keeps its block B group (id 2), so the two new groups become 3 and 4, with their members intact
+    members = group_members(get_upload(first).id, BLOCK_A)
+    assert set(members) == {3, 4}
+    assert {f"{first}_{BLOCK_A}_1"} < members[3] and len(
+        members[3]
+    ) == 2  # the first upload's study and the published one
+    assert members[4] == {f"{second}_{BLOCK_A}_1"}
+    assert list(group_members(get_upload(first).id, BLOCK_B)) == [2]
+
+
+def test_incoming_associations_replace_matching_ones_and_the_rest_are_kept(request_data, mock_redis):
+    def second_payload(guid, first_guid):
+        payload = second_upload_payload(guid, first_guid)
+        payload["compare_updates"][0]["associations"] = [
+            association(first_guid, SNP_A, beta=0.9),  # replaces the first upload's own association for this variant
+            association(guid, SNP_A, beta=0.3),
+            association(guid, SNP_A, beta=0.7),  # repeats the key above, so this is the one kept
+        ]
+        return payload
+
+    first, second = completed_pair(request_data, mock_redis, second_payload)
+
+    conn = GwasDBClient().connect(read_only=True)
+    try:
+        rows = conn.execute(
+            "SELECT study_id, existing_study_id, beta FROM associations WHERE gwas_upload_id = ? AND variant_id = ?",
+            [get_upload(first).id, get_variant_id(SNP_A)],
+        ).fetchall()
+    finally:
+        conn.close()
+    betas = {(study_id, existing_study_id): round(beta, 3) for study_id, existing_study_id, beta in rows}
+    assert len(rows) == len(betas), "one row per variant and study"
+    assert betas[(get_upload(first).id, None)] == 0.9
+    assert betas[(get_upload(second).id, None)] == 0.7
+    existing_study_id = [key[1] for key in betas if key[1] is not None]
+    assert len(existing_study_id) == 1, "the association for the published study, not in the incoming rows, is kept"
+
+
+def test_compare_update_for_the_upload_itself_and_unknown_ld_blocks_are_ignored(request_data, mock_redis):
+    def second_payload(guid, first_guid):
+        payload = second_upload_payload(guid, first_guid)
+        payload["compare_updates"].append({"guid": guid, "ld_blocks": [BLOCK_A]})
+        payload["compare_updates"][0]["ld_blocks"].append("EUR/9/1-2")
+        return payload
+
+    first, second = completed_pair(request_data, mock_redis, second_payload)
+
+    assert len(group_members(get_upload(second).id, BLOCK_A)) == 1, "the upload's own results were not wiped"
+    assert list(group_members(get_upload(first).id, BLOCK_A).values()) == list(
+        group_members(get_upload(second).id, BLOCK_A).values()
+    )
+
+
+def test_repeating_a_put_for_fewer_blocks_leaves_nothing_pointing_at_removed_extractions(request_data, mock_redis):
+    first, second = completed_pair(request_data, mock_redis)
+    first_before = snapshot(get_upload(first).id)
+
+    payload = second_upload_payload(second, first)
+    payload["compare_updates"] = [{"guid": first, "ld_blocks": []}]
+    assert put_success(second, payload).status_code == 200
+
+    assert_no_dangling_references()
+    # The second upload's extractions were replaced, so the first upload no longer refers to the old ones
+    assert not any(member.startswith(second) for member in pair_members(get_upload(first).id))
+    assert snapshot(get_upload(first).id)["groups"] != first_before["groups"]
+
+
+def test_failed_put_for_a_completed_upload_keeps_its_previous_results(request_data, mock_redis):
+    first, second = completed_pair(request_data, mock_redis)
+    before = (snapshot(get_upload(first).id), snapshot(get_upload(second).id))
+
+    payload = second_upload_payload(second, first)
+    payload["coloc_groups"].append(coloc_group(2, "unknown-study_EUR/1/21002467-22858108_1", SNP_A, BLOCK_A))
+    response = put_success(second, payload)
+
+    assert response.status_code == 500
+    assert get_upload(second).status == GwasStatus.COMPLETED
+    assert (snapshot(get_upload(first).id), snapshot(get_upload(second).id)) == before
+    assert_no_dangling_references()
+
+
+def test_put_without_compare_updates_leaves_other_uploads_alone(request_data, mock_redis):
+    first, second = completed_pair(request_data, mock_redis)
+    other = upload(request_data, mock_redis)[0]
+    first_before = snapshot(get_upload(first).id)
+
+    assert put_success(other, first_upload_payload(other)).status_code == 200
+
+    assert snapshot(get_upload(first).id) == first_before
+
+
+def test_put_with_a_compare_update_missing_its_guid_is_rejected(request_data, mock_redis):
+    guid = upload(request_data, mock_redis)[0]
+
+    response = put_success(guid, {"compare_updates": [{"ld_blocks": [BLOCK_A]}]})
+
+    assert response.status_code == 422
+    assert get_upload(guid).status == GwasStatus.PROCESSING
+    fail_upload(guid)
