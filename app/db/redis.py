@@ -193,6 +193,26 @@ class RedisClient(metaclass=Singleton):
 
         return entries
 
+    def get_guids_from_queue(self, queue_name: str) -> list[str]:
+        """
+        Get the GUIDs of all messages in a queue (messages look like {"file_location": ..., "metadata": {"guid": ...}}).
+        Unlike the other queue helpers this raises if Redis can't be read, so that callers deciding what is safe
+        to delete never mistake an unreadable queue for an empty one.
+        """
+        if queue_name not in self.accepted_queue_names:
+            raise ValueError(f"Queue name {queue_name} is not accepted")
+
+        guids = []
+        for message in self.redis.lrange(queue_name, 0, -1):
+            try:
+                guid = json.loads(message).get("metadata", {}).get("guid")
+            except (json.JSONDecodeError, AttributeError, TypeError) as e:
+                logger.warning(f"Error parsing message in {queue_name} to extract GUID: {e}")
+                continue
+            if guid:
+                guids.append(guid)
+        return guids
+
     def get_all_guids_from_dlq(self, queue_name: str) -> list[str]:
         """
         Get all GUIDs from messages in the dead letter queue.

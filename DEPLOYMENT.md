@@ -24,25 +24,26 @@ The 'process GWAS' pipeline allows users to upload their own data, there are a s
 * `./manage_queue.sh retry-dlq <guid>`: Retries a specific GWAS upload that failed
 * `./manage_queue.sh delete-gwas <guid>`: Deletes GWAS from database, oracle bucket, and upload server
 * `./manage_queue.sh delete-all-dlq`: Delete all messages from the DLQ
+* `./manage_queue.sh cleanup-failed [older_than_days] [dry-run]`: Deletes the files and results of uploads that failed more than `older_than_days` (default 30) ago.  The `gwas_upload` row is kept, marked `deleted`.  Uploads still in the DLQ, the queue or in progress are skipped.  This runs monthly (see below), use `dry-run` to see what it would delete.
 
 
-### Renewing the SSL certificate
+### Scheduled jobs (cron)
 
-**Swarm has no built-in “run daily” scheduler**—use **`scripts/refresh_ssl_certs.sh`** on the **Swarm manager** (same host as `docker stack deploy`). It runs **`certbot renew`** in a one-off container, then **`nginx -s reload`** on the running **`gpmap_frontend`** task so nginx picks up certs from `certbot/letsencrypt` without a rolling service restart. The **`gpmap_certbot`** service stays at **0 replicas** (renew is not a long-running Swarm task).
+**Swarm has no built-in scheduler**, so the scheduled jobs run from cron on the **Swarm manager** (same host as `docker stack deploy`).  They are all defined in **`scripts/gpmap.cron`**, which CI copies to the server with the other scripts and the update scripts (`update_code_and_restart.sh`, `update_data_update_code_restart.sh`, `rollback_data_update_code_restart.sh`) install to `/etc/cron.d/gpmap` using `install_cron.sh`.  A rebuilt server therefore gets the jobs back on its first deploy, and changing a schedule is a normal code change.
 
-#### Run the script every day (cron on the manager)
+| Job | Schedule | Script | Log |
+| --- | --- | --- | --- |
+| Renew SSL certificates | daily 06:30 | `refresh_ssl_certs.sh` | `/var/log/gpmap-refresh-ssl.log` |
+| Remove unused docker images / containers | Sundays 07:00 | `cleanup_docker.sh` | `/var/log/gpmap-cleanup-docker.log` |
+| Clean up GWAS uploads that failed over 30 days ago | 1st of the month 08:00 | `cleanup_failed_gwas_uploads.sh` | `/var/log/gpmap-cleanup-failed-gwas.log` |
 
-Schedule **`cron`** (or a **systemd timer**) on that host. The script uses **`sudo docker`**, so use **root’s crontab** or passwordless sudo for the deploy user.
+Each job runs under `flock -n` so runs never overlap, and the scripts are run with `/bin/bash` so they don't need the executable bit.  The jobs run as root, because the scripts use `sudo docker`.
 
-Example root crontab entry (03:30 daily, log file, optional lock to avoid overlap):
+`refresh_ssl_certs.sh` runs **`certbot renew`** in a one-off container, then **`nginx -s reload`** on the running **`gpmap_frontend`** task so nginx picks up certs from `certbot/letsencrypt` without a rolling service restart.  The **`gpmap_certbot`** service stays at **0 replicas** (renew is not a long-running Swarm task).
 
-```bash
-sudo crontab -e
+If you previously added these jobs by hand with `sudo crontab -e`, remove those entries after the first deploy that installs `/etc/cron.d/gpmap`, so the jobs don't run twice.
 
-30 7 * * 1 flock -n /tmp/gpmap-refresh-ssl.lock /home/opc/genotype-phenotype-api/scripts/refresh_ssl_certs.sh >> /var/log/gpmap-refresh-ssl.log 2>&1
-```
-
-Change the path to your checkout. Other options: **CI + SSH** to the manager, or a small **sidecar** image with cron—Swarm itself does not need to change.
+Check what is scheduled with `cat /etc/cron.d/gpmap`, and run a job by hand with e.g. `./cleanup_failed_gwas_uploads.sh --dry-run`.
 
 
 ### Docker swarm errors

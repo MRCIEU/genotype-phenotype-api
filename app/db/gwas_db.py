@@ -122,6 +122,20 @@ class GwasDBClient:
             conn.close()
 
     @log_performance
+    def get_failed_gwas_guids_older_than(self, days: int) -> List[str]:
+        """Guids of uploads that failed (last updated, or created if never updated) more than `days` days ago."""
+        conn = self.connect(read_only=True)
+        try:
+            rows = conn.execute(
+                """SELECT guid FROM gwas_upload
+                   WHERE status = ? AND COALESCE(updated_at, created_at) < CURRENT_TIMESTAMP - to_days(?)""",
+                [GwasStatus.FAILED.value, days],
+            ).fetchall()
+            return [row[0] for row in rows]
+        finally:
+            conn.close()
+
+    @log_performance
     def get_gwas_by_guid(self, guid: str):
         conn = self.connect(read_only=True)
         try:

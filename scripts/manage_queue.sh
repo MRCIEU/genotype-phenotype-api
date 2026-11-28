@@ -9,6 +9,7 @@
 #   ./manage_queue.sh delete-all-dlq
 #   ./manage_queue.sh delete-gwas <guid>
 #   ./manage_queue.sh rerun-gwas <guid>
+#   ./manage_queue.sh cleanup-failed [older_than_days] [--dry-run]   (see cleanup_failed_gwas_uploads.sh)
 #
 # Options:
 #   --api-url URL    API base URL (default: http://127.0.0.1:8000 or GPMAP_API_URL)
@@ -30,6 +31,7 @@ usage() {
     echo "  $0 rerun-gwas <guid>"
     echo "  $0 delete-all-dlq"
     echo "  $0 delete-gwas <guid>"
+    echo "  $0 cleanup-failed [older_than_days] [dry-run]"
     echo ""
     echo "Options:"
     echo "  --api-url URL    API base URL (default: http://127.0.0.1:8000 or GPMAP_API_URL)"
@@ -73,6 +75,11 @@ elif [[ "$CMD" == "delete-all-dlq" ]]; then
 elif [[ "$CMD" == "delete-gwas" ]]; then
     GUID="${1:?Error: GUID required for delete}"
     curl -sS -X DELETE "${BASE}/gwas/${GUID}"
+elif [[ "$CMD" == "cleanup-failed" ]]; then
+    DAYS="${1:-30}"
+    DRY_RUN=false
+    [[ "${2:-}" == "dry-run" || "${2:-}" == "--dry-run" ]] && DRY_RUN=true
+    curl -sS -X POST "${BASE}/gwas/cleanup-failed?older_than_days=${DAYS}&dry_run=${DRY_RUN}"
 else
     echo "Error: unknown command '$CMD'" >&2
     usage 1

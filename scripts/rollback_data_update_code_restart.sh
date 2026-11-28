@@ -19,6 +19,9 @@ mv /home/opc/gpmap_data/db/ld_backup.db /home/opc/gpmap_data/db/ld.db
 
 sudo docker stack deploy -c docker-swarm.yml gpmap --resolve-image always --prune --detach=true
 
+echo "Installing cron jobs"
+bash /home/opc/genotype-phenotype-api/install_cron.sh
+
 echo "Refreshing cache"
 sleep 5
 bash /home/opc/genotype-phenotype-api/refresh_cache.sh

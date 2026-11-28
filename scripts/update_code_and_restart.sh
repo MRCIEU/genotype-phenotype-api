@@ -18,3 +18,6 @@ for i in $(seq 1 100); do
 done
 
 bash /home/opc/genotype-phenotype-api/backup_gwas_upload_db.sh
+
+echo "Installing cron jobs"
+bash /home/opc/genotype-phenotype-api/install_cron.sh
