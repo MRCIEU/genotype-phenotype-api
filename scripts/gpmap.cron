@@ -1,0 +1,12 @@
+# GPMap scheduled jobs. Installed to /etc/cron.d/gpmap on the Swarm manager by scripts/install_cron.sh
+# (run by the update scripts), so a rebuilt server gets them back on its first deploy.
+# CI copies scripts/* flat into /home/opc/genotype-phenotype-api/, so that is where the scripts are run from.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+
+# Renew SSL certificates daily
+30 6 * * * root flock -n /tmp/gpmap-refresh-ssl.lock /bin/bash /home/opc/genotype-phenotype-api/refresh_ssl_certs.sh >> /var/log/gpmap-refresh-ssl.log 2>&1
+# Remove unused docker images and containers weekly (Sundays)
+0 7 * * 0 root flock -n /tmp/gpmap-cleanup-docker.lock /bin/bash /home/opc/genotype-phenotype-api/cleanup_docker.sh >> /var/log/gpmap-cleanup-docker.log 2>&1
+# Delete files and results of GWAS uploads that failed more than 30 days ago, monthly (1st)
+0 8 1 * * root flock -n /tmp/gpmap-cleanup-failed-gwas.lock /bin/bash /home/opc/genotype-phenotype-api/cleanup_failed_gwas_uploads.sh >> /var/log/gpmap-cleanup-failed-gwas.log 2>&1

@@ -3,7 +3,9 @@ from os import system
 import pytest
 from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
+from app.db.gwas_db import GwasDBClient
 from app.main import app
+from app.services.gwas_upload_service import GwasUploadService
 
 client = TestClient(app)
 
@@ -288,3 +290,138 @@ def test_delete_gwas_success(mock_oci_service):
 
     assert response.status_code == 200
     assert f"Successfully deleted GWAS upload with GUID {guid} and all associated data" in response.json()["message"]
+
+
+def insert_upload(guid, status, days_ago, failure_reason=None):
+    conn = GwasDBClient().connect()
+    try:
+        conn.execute(
+            """INSERT INTO gwas_upload (guid, email, name, sample_size, ancestry, variable_type, is_published,
+                   should_be_added, status, failure_reason, created_at, updated_at)
+               VALUES (?, 'a@b.com', 'study', 100, 'EUR', 'continuous', false, false, ?, ?,
+                   CURRENT_TIMESTAMP - to_days(?), CURRENT_TIMESTAMP - to_days(?))""",
+            [guid, status, failure_reason, days_ago, days_ago],
+        )
+    finally:
+        conn.close()
+
+
+def get_status_and_failure_reason(guid):
+    conn = GwasDBClient().connect(read_only=True)
+    try:
+        return conn.execute("SELECT status, failure_reason FROM gwas_upload WHERE guid = ?", [guid]).fetchone()
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def failed_uploads(mocker):
+    """Failed uploads of various ages, some of which are in a queue, plus old uploads that did not fail."""
+    guids = {
+        name: f"cleanup-{name}" for name in ("old", "recent", "dlq", "queued", "in_progress", "completed", "processing")
+    }
+    insert_upload(guids["old"], "failed", 40, "Caught error: bad columns")
+    insert_upload(guids["recent"], "failed", 5, "Caught error: bad columns")
+    insert_upload(guids["dlq"], "failed", 40, "pipeline crashed")
+    insert_upload(guids["queued"], "failed", 40, "pipeline crashed")
+    insert_upload(guids["in_progress"], "failed", 40, "pipeline crashed")
+    insert_upload(guids["completed"], "completed", 40)
+    insert_upload(guids["processing"], "processing", 40)
+
+    redis_client = Mock()
+    redis_client.process_gwas_queue = "process_gwas"
+    redis_client.process_gwas_in_progress = "process_gwas_in_progress"
+    redis_client.get_all_guids_from_dlq.return_value = [guids["dlq"]]
+    queue_guids = {"process_gwas": [guids["queued"]], "process_gwas_in_progress": [guids["in_progress"]]}
+    redis_client.get_guids_from_queue.side_effect = lambda queue_name: queue_guids[queue_name]
+    mocker.patch("app.api.v1.endpoints.internal.RedisClient", return_value=redis_client)
+    yield guids, redis_client
+
+    conn = GwasDBClient().connect()
+    try:
+        conn.execute("DELETE FROM gwas_upload WHERE guid LIKE 'cleanup-%'")
+    finally:
+        conn.close()
+
+
+def test_cleanup_failed_gwas_deletes_old_failed_uploads_that_are_not_in_a_queue(failed_uploads, mock_oci_service):
+    guids, _ = failed_uploads
+    mock_oci_service.delete_prefix.reset_mock()
+
+    response = client.post("/v1/internal/gwas/cleanup-failed")
+
+    assert response.status_code == 200, response.json()
+    assert response.json() == {
+        "dry_run": False,
+        "candidates": [guids["old"]],
+        "skipped": [guids["dlq"], guids["queued"], guids["in_progress"]],
+        "deleted": [guids["old"]],
+        "errors": {},
+    }
+    # The row is kept, marked deleted, with its failure reason; the files are removed
+    assert get_status_and_failure_reason(guids["old"]) == ("deleted", "Caught error: bad columns")
+    mock_oci_service.delete_prefix.assert_called_once_with(f"gwas_upload/{guids['old']}/")
+    for name in ("recent", "dlq", "queued", "in_progress"):
+        assert get_status_and_failure_reason(guids[name])[0] == "failed"
+    assert get_status_and_failure_reason(guids["completed"])[0] == "completed"
+    assert get_status_and_failure_reason(guids["processing"])[0] == "processing"
+
+
+def test_cleanup_failed_gwas_older_than_days_can_be_changed(failed_uploads):
+    guids, _ = failed_uploads
+
+    response = client.post("/v1/internal/gwas/cleanup-failed?older_than_days=1&dry_run=true")
+
+    assert response.status_code == 200
+    assert guids["recent"] in response.json()["candidates"]
+
+
+def test_cleanup_failed_gwas_dry_run_deletes_nothing(failed_uploads, mock_oci_service):
+    guids, _ = failed_uploads
+    mock_oci_service.delete_prefix.reset_mock()
+
+    response = client.post("/v1/internal/gwas/cleanup-failed?dry_run=true")
+
+    assert response.status_code == 200
+    assert response.json()["dry_run"] is True
+    assert response.json()["candidates"] == [guids["old"]]
+    assert response.json()["deleted"] == []
+    assert get_status_and_failure_reason(guids["old"])[0] == "failed"
+    mock_oci_service.delete_prefix.assert_not_called()
+
+
+def test_cleanup_failed_gwas_carries_on_after_an_upload_fails_to_delete(failed_uploads, mocker):
+    guids, redis_client = failed_uploads
+    redis_client.get_all_guids_from_dlq.return_value = []
+    redis_client.get_guids_from_queue.side_effect = lambda queue_name: []
+    delete = GwasUploadService.delete_gwas_upload
+
+    def delete_unless_dlq(self, guid):
+        if guid == guids["dlq"]:
+            raise RuntimeError("bucket unavailable")
+        return delete(self, guid)
+
+    mocker.patch.object(GwasUploadService, "delete_gwas_upload", delete_unless_dlq)
+
+    response = client.post("/v1/internal/gwas/cleanup-failed")
+
+    assert response.status_code == 200
+    assert set(response.json()["deleted"]) == {guids["old"], guids["queued"], guids["in_progress"]}
+    assert response.json()["errors"] == {guids["dlq"]: "bucket unavailable"}
+    assert get_status_and_failure_reason(guids["dlq"])[0] == "failed"
+
+
+def test_cleanup_failed_gwas_does_nothing_when_the_queues_cannot_be_read(failed_uploads, mock_oci_service):
+    guids, redis_client = failed_uploads
+    redis_client.redis.ping.side_effect = ConnectionError("redis is down")
+    mock_oci_service.delete_prefix.reset_mock()
+
+    response = client.post("/v1/internal/gwas/cleanup-failed")
+
+    assert response.status_code == 500
+    assert get_status_and_failure_reason(guids["old"])[0] == "failed"
+    mock_oci_service.delete_prefix.assert_not_called()
+
+
+def test_cleanup_failed_gwas_rejects_a_non_positive_age():
+    assert client.post("/v1/internal/gwas/cleanup-failed?older_than_days=0").status_code == 422

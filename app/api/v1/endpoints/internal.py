@@ -1,5 +1,5 @@
 import traceback
-from fastapi import APIRouter, HTTPException, Request, Path
+from fastapi import APIRouter, HTTPException, Request, Path, Query
 import json
 import os
 
@@ -206,9 +206,7 @@ async def rerun_gwas(request: Request, guid: str = Path(..., description="GUID o
             try:
                 study_metadata = json.loads(oci_service.get_file(metadata_object_name))
             except Exception:
-                raise HTTPException(
-                    status_code=404, detail=f"study_metadata.json not found for GWAS with GUID {guid}"
-                )
+                raise HTTPException(status_code=404, detail=f"study_metadata.json not found for GWAS with GUID {guid}")
 
             raw_file_location = study_metadata.get("file_location")
             if not raw_file_location:
@@ -219,13 +217,83 @@ async def rerun_gwas(request: Request, guid: str = Path(..., description="GUID o
 
             filename = os.path.basename(raw_file_location)
             file_location = f"gwas_upload/{guid}/{filename}"
-            redis_client.add_gwas_to_queue(file_location, json.loads(gwas.upload_metadata))
+            upload_metadata = json.loads(gwas.upload_metadata)
+            # Include uploads that were compared with this one, so re-running it doesn't drop their results
+            expanded_guids, processing_guids = GwasUploadService().expand_compare_with_upload_guids(
+                upload_metadata.get("compare_with_upload_guids") or [], own_guid=guid
+            )
+            if processing_guids:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Uploads linked to this one are still processing: {', '.join(processing_guids)}",
+                )
+            upload_metadata["compare_with_upload_guids"] = expanded_guids
+            redis_client.add_gwas_to_queue(file_location, upload_metadata)
 
             return {"message": f"Successfully rerun GWAS upload with GUID {guid}"}
         except HTTPException as e:
             raise e
         except Exception as e:
             logger.error(f"Error in rerun_gwas: {e}\n{traceback.format_exc()}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+    return await run_sync(_run)
+
+
+@router.post(
+    "/gwas/cleanup-failed",
+    response_model=dict,
+    include_in_schema=False,
+    summary="Clean up old failed GWAS uploads",
+    description=(
+        "Deletes the files and results of uploads that failed more than older_than_days ago, keeping the gwas_upload "
+        "row (marked deleted). Uploads that are in the dead letter queue, the queue, or in progress are skipped."
+    ),
+)
+@time_endpoint
+@limiter.limit(DEFAULT_RATE_LIMIT)
+async def cleanup_failed_gwas(
+    request: Request,
+    older_than_days: int = Query(
+        30, ge=1, description="Only clean up uploads that failed more than this many days ago"
+    ),
+    dry_run: bool = Query(False, description="Only report what would be deleted"),
+):
+    def _run():
+        try:
+            redis_client = RedisClient()
+            # Fail rather than treat an unreadable queue as empty, which would make everything in it look deletable
+            redis_client.redis.ping()
+            guids_to_keep = (
+                set(redis_client.get_all_guids_from_dlq(redis_client.process_gwas_queue))
+                | set(redis_client.get_guids_from_queue(redis_client.process_gwas_queue))
+                | set(redis_client.get_guids_from_queue(redis_client.process_gwas_in_progress))
+            )
+
+            failed_guids = GwasDBClient().get_failed_gwas_guids_older_than(older_than_days)
+            skipped = [guid for guid in failed_guids if guid in guids_to_keep]
+            candidates = [guid for guid in failed_guids if guid not in guids_to_keep]
+            result = {"dry_run": dry_run, "candidates": candidates, "skipped": skipped, "deleted": [], "errors": {}}
+            if dry_run:
+                return result
+
+            gwas_upload_service = GwasUploadService()
+            for guid in candidates:
+                try:
+                    gwas_upload_service.delete_gwas_upload(guid)
+                    result["deleted"].append(guid)
+                except Exception as e:
+                    logger.error(f"Error cleaning up failed GWAS upload {guid}: {e}\n{traceback.format_exc()}")
+                    result["errors"][guid] = str(e)
+            logger.info(
+                f"Cleaned up {len(result['deleted'])} failed GWAS uploads, "
+                f"skipped {len(skipped)}, {len(result['errors'])} errors"
+            )
+            return result
+        except HTTPException as e:
+            raise e
+        except Exception as e:
+            logger.error(f"Error in cleanup_failed_gwas: {e}\n{traceback.format_exc()}")
             raise HTTPException(status_code=500, detail=str(e))
 
     return await run_sync(_run)

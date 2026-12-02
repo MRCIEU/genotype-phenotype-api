@@ -1,7 +1,8 @@
+from contextlib import contextmanager, suppress
 from typing import Any, List, Optional
 import duckdb
 from loguru import logger
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import retry, stop_after_delay, wait_random_exponential
 import json
 import threading
 from app.config import get_settings
@@ -21,12 +22,23 @@ settings = get_settings()
 # not attached and both try to attach it, failing with 'database with name "studies_db" already exists'.
 _attach_lock = threading.Lock()
 
+INSERT_CHUNK_SIZE = 1000
+
+
+def _log_and_raise_connect_failure(retry_state):
+    error = retry_state.outcome.exception()
+    logger.error(f"Failed to connect to DuckDB after {retry_state.attempt_number} attempts: {error}")
+    raise error
+
 
 class GwasDBClient:
+    # Another process (e.g. the other uvicorn worker) holding a write connection makes DuckDB refuse this one
+    # until it closes, usually within milliseconds to seconds, so retry quickly with jitter.
+    # Individual failed attempts only log a warning; the error (reported to Sentry) is logged once retries run out.
     @retry(
-        stop=stop_after_attempt(10),
-        wait=wait_exponential(multiplier=1, min=4, max=20),
-        reraise=True,
+        stop=stop_after_delay(60),
+        wait=wait_random_exponential(multiplier=0.1, max=2),
+        retry_error_callback=_log_and_raise_connect_failure,
     )
     def connect(self, read_only: bool = False) -> duckdb.DuckDBPyConnection:
         """Connect to DuckDB with retries.
@@ -47,8 +59,58 @@ class GwasDBClient:
             conn.execute("SELECT 1").fetchone()
             return conn
         except Exception as e:
-            logger.error(f"Failed to connect to DuckDB: {e}")
+            logger.warning(f"Failed to connect to DuckDB, may retry: {e}")
             raise
+
+    @contextmanager
+    def transaction(self):
+        """
+        Yields one read-write connection inside a transaction: committed when the block exits, rolled back if it
+        raises. Pass the yielded connection as `conn` to the write methods to make them part of the transaction.
+        Do all reads that don't need to see the transaction's writes before opening it, because a read-write
+        connection stops other threads in this process from opening read-only ones until it closes.
+        """
+        conn = self.connect()
+        try:
+            conn.begin()
+            yield conn
+            conn.commit()
+        except Exception:
+            with suppress(duckdb.Error):
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _write_connection(self, conn: Optional[duckdb.DuckDBPyConnection] = None):
+        """Uses the connection of the caller's transaction if given, otherwise a short-lived committed one."""
+        if conn is not None:
+            yield conn
+            return
+        conn = self.connect()
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _insert_models(conn, table: str, fields: list[str], models: list, returning: bool = False) -> list:
+        """Insert models in multi-row VALUES chunks. One statement per row is autocommitted individually and
+        is far slower, which keeps the write lock on the file held (blocking other workers) for much longer."""
+        fields_str = ", ".join(fields)
+        row_placeholders = "(" + ", ".join(["?" for _ in fields]) + ")"
+        results = []
+        for start in range(0, len(models), INSERT_CHUNK_SIZE):
+            chunk = models[start : start + INSERT_CHUNK_SIZE]
+            values = [getattr(model, field) for model in chunk for field in fields]
+            query = f"INSERT INTO {table} ({fields_str}) VALUES {', '.join([row_placeholders] * len(chunk))}"
+            if returning:
+                results.extend(conn.execute(query + " RETURNING *", values).fetchall())
+            else:
+                conn.execute(query, values)
+        return results
 
     @log_performance
     def get_gwases(self):
@@ -56,6 +118,20 @@ class GwasDBClient:
         try:
             result = conn.execute("SELECT * FROM gwas_upload").fetchall()
             return result
+        finally:
+            conn.close()
+
+    @log_performance
+    def get_failed_gwas_guids_older_than(self, days: int) -> List[str]:
+        """Guids of uploads that failed (last updated, or created if never updated) more than `days` days ago."""
+        conn = self.connect(read_only=True)
+        try:
+            rows = conn.execute(
+                """SELECT guid FROM gwas_upload
+                   WHERE status = ? AND COALESCE(updated_at, created_at) < CURRENT_TIMESTAMP - to_days(?)""",
+                [GwasStatus.FAILED.value, days],
+            ).fetchall()
+            return [row[0] for row in rows]
         finally:
             conn.close()
 
@@ -334,25 +410,10 @@ class GwasDBClient:
             conn.close()
 
     @log_performance
-    def populate_associations(self, associations: List[UploadAssociation]):
-        conn = self.connect()
-        try:
+    def populate_associations(self, associations: List[UploadAssociation], conn=None):
+        with self._write_connection(conn) as conn:
             assoc_fields = list(UploadAssociation.model_fields.keys())
-            assoc_fields_str = ", ".join(assoc_fields)
-            assoc_placeholders = ", ".join(["?" for _ in assoc_fields])
-
-            for assoc in associations:
-                values = [getattr(assoc, field) for field in assoc_fields]
-                conn.execute(
-                    f"""
-                    INSERT INTO associations ({assoc_fields_str})
-                    VALUES ({assoc_placeholders})
-                """,
-                    values,
-                )
-            conn.commit()
-        finally:
-            conn.close()
+            self._insert_models(conn, "associations", assoc_fields, associations)
 
     @log_performance
     def create_gwas_upload(self, gwas_request: ProcessGwasRequest):
@@ -394,11 +455,14 @@ class GwasDBClient:
 
     @log_performance
     def delete_gwas_upload(self, guid: str):
-        conn = self.connect()
-        try:
+        with self.transaction() as conn:
             tables = conn.execute(
                 "SELECT table_name FROM information_schema.tables WHERE table_schema='main' AND table_name='associations'"
             ).fetchall()
+            gwas_upload_row = conn.execute("SELECT id FROM gwas_upload WHERE guid = ?", [guid]).fetchone()
+            if tables and gwas_upload_row:
+                self._delete_references_from_other_uploads(conn, gwas_upload_row[0])
+            self._remove_guid_from_compare_lists(conn, guid)
             if tables:
                 conn.execute(
                     "DELETE FROM associations WHERE gwas_upload_id = (SELECT id FROM gwas_upload WHERE guid = ?)",
@@ -419,9 +483,21 @@ class GwasDBClient:
                 "UPDATE gwas_upload SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE guid = ?",
                 [GwasStatus.DELETED.value, guid],
             )
-            conn.commit()
-        finally:
-            conn.close()
+
+    @staticmethod
+    def _remove_guid_from_compare_lists(conn, guid: str) -> None:
+        """Remove a guid from the stored compare_with_upload_guids of every other upload."""
+        rows = conn.execute(
+            "SELECT id, upload_metadata FROM gwas_upload WHERE upload_metadata LIKE ?", [f"%{guid}%"]
+        ).fetchall()
+        for gwas_upload_id, upload_metadata in rows:
+            metadata = json.loads(upload_metadata)
+            compare_guids = metadata.get("compare_with_upload_guids") or []
+            if guid in compare_guids:
+                metadata["compare_with_upload_guids"] = [g for g in compare_guids if g != guid]
+                conn.execute(
+                    "UPDATE gwas_upload SET upload_metadata = ? WHERE id = ?", [json.dumps(metadata), gwas_upload_id]
+                )
 
     @log_performance
     def delete_all_gwases(self):
@@ -441,85 +517,115 @@ class GwasDBClient:
             conn.close()
 
     @log_performance
-    def delete_uploaded_data_for_gwas_upload_id(self, gwas_upload_id: int) -> None:
+    def delete_uploaded_data_for_gwas_upload_id(self, gwas_upload_id: int, conn=None) -> None:
         """
         Remove child rows for a GWAS upload (associations, coloc_groups, coloc_pairs,
-        study_extractions). Does not delete the gwas_upload row. Used after a failed
-        PUT success handler or to recover from a partially applied update.
+        study_extractions), including rows other uploads hold that point at its study extractions
+        (from compare_updates). Does not delete the gwas_upload row. Used before re-applying
+        a PUT success, or to recover from a partially applied update.
         """
-        with self.connect() as conn:
+        with self._write_connection(conn) as conn:
+            self._delete_references_from_other_uploads(conn, gwas_upload_id)
             conn.execute("DELETE FROM associations WHERE gwas_upload_id = ?", [gwas_upload_id])
             conn.execute("DELETE FROM coloc_groups WHERE gwas_upload_id = ?", [gwas_upload_id])
             conn.execute("DELETE FROM coloc_pairs WHERE gwas_upload_id = ?", [gwas_upload_id])
             conn.execute("DELETE FROM study_extractions WHERE gwas_upload_id = ?", [gwas_upload_id])
-            conn.commit()
+
+    @staticmethod
+    def _delete_references_from_other_uploads(conn, gwas_upload_id: int) -> None:
+        """
+        Other uploads that were compared with this one hold coloc groups, pairs and associations
+        that point at this upload's study extractions. Remove them before those extractions go.
+        """
+        own_extraction_ids = "SELECT id FROM study_extractions WHERE gwas_upload_id = ?"
+        conn.execute(
+            f"DELETE FROM coloc_groups WHERE gwas_upload_id != ? AND upload_study_extraction_id IN ({own_extraction_ids})",
+            [gwas_upload_id, gwas_upload_id],
+        )
+        conn.execute(
+            f"""DELETE FROM coloc_pairs WHERE gwas_upload_id != ?
+                AND (upload_study_extraction_a_id IN ({own_extraction_ids})
+                     OR upload_study_extraction_b_id IN ({own_extraction_ids}))""",
+            [gwas_upload_id, gwas_upload_id, gwas_upload_id],
+        )
+        conn.execute(
+            "DELETE FROM associations WHERE gwas_upload_id != ? AND study_id = ?", [gwas_upload_id, gwas_upload_id]
+        )
+
+    def delete_coloc_in_ld_blocks(self, conn, gwas_upload_id: int, ld_block_ids: List[int]) -> List[int]:
+        """Delete an upload's coloc groups and pairs in the given LD blocks. Returns the variant ids of the deleted groups."""
+        if not ld_block_ids:
+            return []
+        deleted_groups = conn.execute(
+            "DELETE FROM coloc_groups WHERE gwas_upload_id = ? AND ld_block_id IN (SELECT * FROM UNNEST(?)) RETURNING variant_id",
+            [gwas_upload_id, ld_block_ids],
+        ).fetchall()
+        conn.execute(
+            "DELETE FROM coloc_pairs WHERE gwas_upload_id = ? AND ld_block_id IN (SELECT * FROM UNNEST(?))",
+            [gwas_upload_id, ld_block_ids],
+        )
+        return list({row[0] for row in deleted_groups if row[0] is not None})
+
+    def get_max_coloc_group_id(self, conn, gwas_upload_id: int) -> int:
+        return conn.execute(
+            "SELECT COALESCE(MAX(coloc_group_id), 0) FROM coloc_groups WHERE gwas_upload_id = ?", [gwas_upload_id]
+        ).fetchone()[0]
+
+    def replace_associations(self, conn, gwas_upload_id: int, associations: List[UploadAssociation]) -> None:
+        """
+        Insert associations, replacing any the upload already has for the same
+        (variant, study / existing study). Where the incoming rows repeat a key, the last one wins.
+        """
+        by_key = {(a.variant_id, a.study_id, a.existing_study_id): a for a in associations}
+        if not by_key:
+            return
+        assoc_fields = list(UploadAssociation.model_fields.keys())
+        conn.execute("CREATE TEMP TABLE incoming_associations AS SELECT * FROM associations LIMIT 0")
+        try:
+            self._insert_models(conn, "incoming_associations", assoc_fields, list(by_key.values()))
+            conn.execute(
+                """DELETE FROM associations WHERE gwas_upload_id = ? AND EXISTS (
+                    SELECT 1 FROM incoming_associations incoming
+                    WHERE incoming.variant_id = associations.variant_id
+                    AND incoming.study_id IS NOT DISTINCT FROM associations.study_id
+                    AND incoming.existing_study_id IS NOT DISTINCT FROM associations.existing_study_id)""",
+                [gwas_upload_id],
+            )
+            conn.execute(
+                f"INSERT INTO associations ({', '.join(assoc_fields)}) SELECT {', '.join(assoc_fields)} FROM incoming_associations"
+            )
+        finally:
+            conn.execute("DROP TABLE incoming_associations")
+
+    def delete_associations_without_coloc_group(self, conn, gwas_upload_id: int, variant_ids: List[int]) -> None:
+        """Of the given variants, delete an upload's associations for those that are no longer in any of its coloc groups."""
+        if not variant_ids:
+            return
+        conn.execute(
+            """DELETE FROM associations WHERE gwas_upload_id = ? AND variant_id IN (SELECT * FROM UNNEST(?))
+               AND variant_id NOT IN (
+                   SELECT variant_id FROM coloc_groups WHERE gwas_upload_id = ? AND variant_id IS NOT NULL)""",
+            [gwas_upload_id, variant_ids, gwas_upload_id],
+        )
 
     @log_performance
-    def populate_study_extractions(self, study_extractions: List[UploadStudyExtraction]):
-        conn = self.connect()
-        results = []
-        try:
+    def populate_study_extractions(self, study_extractions: List[UploadStudyExtraction], conn=None):
+        with self._write_connection(conn) as conn:
             study_fields = list(UploadStudyExtraction.model_fields.keys())
             study_fields.remove("id")
-            study_fields_str = ", ".join(study_fields)
-            study_placeholders = ", ".join(["?" for _ in study_fields])
-            for study in study_extractions:
-                values = [getattr(study, field) for field in study_fields]
-                result = conn.execute(
-                    f"""
-                    INSERT INTO study_extractions ({study_fields_str})
-                    VALUES ({study_placeholders})
-                    RETURNING *
-                """,
-                    values,
-                ).fetchone()
-                results.append(result)
-            conn.commit()
-        finally:
-            conn.close()
-        return results
+            return self._insert_models(conn, "study_extractions", study_fields, study_extractions, returning=True)
 
     @log_performance
-    def populate_coloc_groups(self, colocs: List[UploadColocGroup]):
-        conn = self.connect()
-        try:
+    def populate_coloc_groups(self, colocs: List[UploadColocGroup], conn=None):
+        with self._write_connection(conn) as conn:
             coloc_fields = list(UploadColocGroup.model_fields.keys())
-            coloc_fields_str = ", ".join(coloc_fields)
-            coloc_placeholders = ", ".join(["?" for _ in coloc_fields])
-
-            for coloc in colocs:
-                values = [getattr(coloc, field) for field in coloc_fields]
-                conn.execute(
-                    f"""
-                    INSERT INTO coloc_groups ({coloc_fields_str})
-                    VALUES ({coloc_placeholders})
-                """,
-                    values,
-                )
-            conn.commit()
-        finally:
-            conn.close()
+            self._insert_models(conn, "coloc_groups", coloc_fields, colocs)
 
     @log_performance
-    def populate_coloc_pairs(self, coloc_pairs: List[UploadColocPair]):
-        conn = self.connect()
-        try:
+    def populate_coloc_pairs(self, coloc_pairs: List[UploadColocPair], conn=None):
+        with self._write_connection(conn) as conn:
             coloc_pair_fields = list(UploadColocPair.model_fields.keys())
-            coloc_pair_fields_str = ", ".join(coloc_pair_fields)
-            coloc_pair_placeholders = ", ".join(["?" for _ in coloc_pair_fields])
-
-            for coloc_pair in coloc_pairs:
-                values = [getattr(coloc_pair, field) for field in coloc_pair_fields]
-                conn.execute(
-                    f"""
-                    INSERT INTO coloc_pairs ({coloc_pair_fields_str})
-                    VALUES ({coloc_pair_placeholders})
-                """,
-                    values,
-                )
-            conn.commit()
-        finally:
-            conn.close()
+            self._insert_models(conn, "coloc_pairs", coloc_pair_fields, coloc_pairs)
 
     @log_performance
     def update_gwas_status(
@@ -528,22 +634,19 @@ class GwasDBClient:
         status: GwasStatus,
         failure_reason: Optional[str] = None,
         message: Optional[str] = None,
+        conn=None,
     ):
-        conn = self.connect()
-        try:
+        with self._write_connection(conn) as conn:
             conn.execute(
                 "UPDATE gwas_upload SET status = ?, failure_reason = ?, message = ?, updated_at = CURRENT_TIMESTAMP WHERE guid = ?",
                 [status.value, failure_reason, message, guid],
             )
-            conn.commit()
 
             result = conn.execute(
                 "SELECT id, guid, email, name, sample_size, ancestry, variable_type, is_published, doi, should_be_added, upload_metadata, status, failure_reason, created_at, updated_at, message FROM gwas_upload WHERE guid = ?",
                 [guid],
             )
             return result.fetchone()
-        finally:
-            conn.close()
 
     def get_upload_status_counts(self) -> dict[str, Any]:
         conn = self.connect(read_only=True)

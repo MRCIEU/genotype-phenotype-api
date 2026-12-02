@@ -226,3 +226,47 @@ class TestRedisDLQ:
         """Test clearing DLQ with invalid queue name raises ValueError."""
         with pytest.raises(ValueError, match="Queue name.*is not accepted"):
             redis_client.clear_dlq("invalid_queue")
+
+
+class TestRedisGuidsFromQueue:
+    """Unit tests for reading the GUIDs of the messages in a queue."""
+
+    @pytest.fixture
+    def mock_redis(self):
+        return Mock()
+
+    @pytest.fixture
+    def redis_client(self, mock_redis):
+        with patch("app.db.redis.Redis", return_value=mock_redis):
+            client = RedisClient()
+            client.redis = mock_redis
+            return client
+
+    def test_get_guids_from_queue(self, redis_client, mock_redis):
+        mock_redis.lrange.return_value = [
+            json.dumps({"file_location": "a", "metadata": {"guid": "guid-1"}}),
+            json.dumps({"file_location": "b", "metadata": {"guid": "guid-2"}}),
+        ]
+
+        assert redis_client.get_guids_from_queue(redis_client.process_gwas_queue) == ["guid-1", "guid-2"]
+        mock_redis.lrange.assert_called_once_with("process_gwas", 0, -1)
+
+    def test_get_guids_from_queue_skips_messages_without_a_guid(self, redis_client, mock_redis):
+        mock_redis.lrange.return_value = [
+            "not json",
+            json.dumps(["a list"]),
+            json.dumps({"metadata": {}}),
+            json.dumps({"metadata": {"guid": "guid-1"}}),
+        ]
+
+        assert redis_client.get_guids_from_queue(redis_client.process_gwas_queue) == ["guid-1"]
+
+    def test_get_guids_from_queue_raises_when_redis_cannot_be_read(self, redis_client, mock_redis):
+        mock_redis.lrange.side_effect = ConnectionError("redis is down")
+
+        with pytest.raises(ConnectionError):
+            redis_client.get_guids_from_queue(redis_client.process_gwas_queue)
+
+    def test_get_guids_from_queue_invalid_queue_name(self, redis_client):
+        with pytest.raises(ValueError, match="Queue name.*is not accepted"):
+            redis_client.get_guids_from_queue("invalid_queue")

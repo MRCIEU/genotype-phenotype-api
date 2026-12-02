@@ -38,6 +38,8 @@ router = APIRouter()
 
 logger = get_logger(__name__)
 
+MAX_PROCESSING_UPLOADS_PER_USER = 5
+
 
 @router.post(
     "",
@@ -60,10 +62,13 @@ async def upload_gwas(request: Request, request_body_str: str = Form(..., alias=
             request_body = ProcessGwasRequest.model_validate(request_body_str)
             processing_guids = redis.get_processing_guids_for_user(request_body.email)
 
-            if processing_guids:
+            if len(processing_guids) >= MAX_PROCESSING_UPLOADS_PER_USER:
                 raise HTTPException(
-                    status_code=429,
-                    detail=f"You already have an upload processing (GUIDs: {', '.join(processing_guids)}). Please wait until it finishes.",
+                    status_code=409,
+                    detail=(
+                        f"You already have {len(processing_guids)} uploads processing "
+                        f"(GUIDs: {', '.join(processing_guids)}). Please wait until one finishes."
+                    ),
                 )
 
             if request_body.compare_with_upload_guids:
@@ -87,6 +92,20 @@ async def upload_gwas(request: Request, request_body_str: str = Form(..., alias=
                         status_code=400,
                         detail=f"Invalid or incomplete upload GUIDs to compare with: {', '.join(invalid_guids)}. GUIDs must exist and be completed.",
                     )
+
+                # Compare with everything linked to the requested uploads, so their existing comparisons stay symmetric
+                expanded_guids, processing_guids = GwasUploadService().expand_compare_with_upload_guids(
+                    request_body.compare_with_upload_guids
+                )
+                if processing_guids:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            "Uploads linked to the ones you are comparing with are still processing: "
+                            f"{', '.join(processing_guids)}. Please wait until they finish."
+                        ),
+                    )
+                request_body.compare_with_upload_guids = expanded_guids
 
             # We might want to use a hash of the file contents to generate a GUID,
             # but for now we'll just use a random UUID.
@@ -309,7 +328,8 @@ async def get_gwas(
                 upload_extraction_ids
             )
             upload_extractions = [
-                UploadResultStudyExtraction(**row) for row in convert_duckdb_tuples_to_dicts(upload_rows, upload_columns)
+                UploadResultStudyExtraction(**row)
+                for row in convert_duckdb_tuples_to_dicts(upload_rows, upload_columns)
             ]
 
             associations = None

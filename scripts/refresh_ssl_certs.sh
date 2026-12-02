@@ -1,8 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# Cron on the Swarm manager (same directory as stack deploy):
-# 30 6 * * * flock -n /tmp/gpmap-refresh-ssl.lock /home/opc/genotype-phenotype-api/scripts/refresh_ssl_certs.sh >> /var/log/gpmap-refresh-ssl.log 2>&1
+# Scheduled daily by scripts/gpmap.cron (installed to /etc/cron.d/gpmap on the Swarm manager by install_cron.sh)
 
 REPO_ROOT="/home/opc/genotype-phenotype-api"
 cd "${REPO_ROOT}"

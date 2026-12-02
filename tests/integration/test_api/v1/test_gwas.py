@@ -69,8 +69,12 @@ def test_guid(mock_redis, mock_oci_service, mock_email_service, test_request_dat
     return response.json()["guid"]
 
 
+def _processing_queue_items(count):
+    return [json.dumps({"metadata": {"guid": f"guid-{i}", "email": "ae@email.com"}}) for i in range(count)]
+
+
 def test_upload_gwas_duplicate(test_guid, mock_redis, test_request_data):
-    mock_redis.lrange.return_value = [json.dumps({"metadata": {"guid": test_guid, "email": "ae@email.com"}})]
+    mock_redis.lrange.return_value = _processing_queue_items(5)
 
     with open("tests/test_data/test_upload.tsv.gz", "rb") as f:
         response = client.post(
@@ -85,7 +89,25 @@ def test_upload_gwas_duplicate(test_guid, mock_redis, test_request_data):
     # Reset mock for other tests
     mock_redis.lrange.return_value = []
 
-    assert response.status_code == 429
+    assert response.status_code == 409
+
+
+def test_upload_gwas_below_processing_limit(test_guid, mock_redis, test_request_data):
+    mock_redis.lrange.return_value = _processing_queue_items(4)
+
+    with open("tests/test_data/test_upload.tsv.gz", "rb") as f:
+        response = client.post(
+            "/v1/gwas/",
+            data={
+                "request": json.dumps(test_request_data),
+            },
+            files={"file": f},
+        )
+
+    # Reset mock for other tests
+    mock_redis.lrange.return_value = []
+
+    assert response.status_code == 200
 
 
 def test_get_gwas_not_found():
