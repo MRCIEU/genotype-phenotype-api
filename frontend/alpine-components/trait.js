@@ -221,7 +221,13 @@ export default function trait() {
          */
         buildSyntheticManhattanMetadata() {
             const meta = structuredClone(defaultManhattanMetadata);
-            const rows = [...(this.data?.coloc_groups ?? []), ...(this.data?.rare_results ?? [])];
+            // For uploads, fit the y-axis to the upload's own rows only, as coloc_groups also holds the
+            // other studies in each group and their stronger hits would squash the upload's peaks
+            const rows = this.userUpload
+                ? (this.data?.coloc_groups ?? []).filter(
+                      c => c.source === "upload" && c.gwas_upload_id === this.data.trait.id
+                  )
+                : [...(this.data?.coloc_groups ?? []), ...(this.data?.rare_results ?? [])];
             let maxLp = 10;
             for (const r of rows) {
                 if (r.min_p != null && r.min_p > 0 && Number.isFinite(r.min_p)) {
@@ -231,17 +237,106 @@ export default function trait() {
             maxLp = Math.min(Math.max(Math.ceil(maxLp * 1.05), 10), 300);
             // Set explicitly (linear, no ticks) so compression fields from the bundled metadata aren't carried over
             meta.y_axis = { max_lp: maxLp, min_lp: 0, min_lp_pixel: 500, max_lp_pixel: 0 };
+            // Uploads use the same log compression above 50 as the pipeline SVGs, so strong hits don't flatten the rest
+            if (this.userUpload && maxLp > 50) {
+                meta.y_axis.scale = "log_compressed";
+                meta.y_axis.compression_start_lp = 50;
+                meta.y_axis.compressed_max_lp = 50 + 50 * Math.log(maxLp / 50);
+                meta.y_axis.ticks = [0, 10, 20, 30, 40, 50, 100, 200, 300]
+                    .filter(lp => lp <= maxLp)
+                    .map(lp => ({ lp }));
+            }
             return meta;
+        },
+
+        /**
+         * Uploads have no pipeline Manhattan SVGs, so draw illustrative ones in the same grey style:
+         * a low jagged floor plus a jittered parabolic tower whose tip sits at each of the upload's lead SNPs.
+         */
+        buildSyntheticManhattanSvgs(metadata) {
+            const svgWidth = metadata.svg_width;
+            const svgHeight = metadata.svg_height;
+            const yAxisMeta = metadata.y_axis;
+
+            // Same y mapping as getTraitGraph (compressLp + yScale), so tower tips line up with the circles
+            const isCompressed = yAxisMeta.scale === "log_compressed";
+            const compressionStart = yAxisMeta.compression_start_lp ?? 50;
+            const maxLp = Math.min(yAxisMeta.max_lp, 300);
+            const yDomainMax = yAxisMeta.compressed_max_lp ?? maxLp;
+            const compressLp = lp => {
+                if (!isCompressed || lp <= compressionStart) return lp;
+                return compressionStart + compressionStart * Math.log(lp / compressionStart);
+            };
+            const lpToY = lp => svgHeight * (1 - compressLp(lp) / yDomainMax);
+
+            // One peak per locus: the upload's own lead SNP
+            const peaksBySnp = {};
+            for (const c of this.data?.coloc_groups ?? []) {
+                if (c.source !== "upload" || c.gwas_upload_id !== this.data.trait.id) continue;
+                if (c.min_p == null || !(c.min_p >= 0)) continue;
+                const existing = peaksBySnp[c.display_snp];
+                if (!existing || c.min_p < existing.min_p) peaksBySnp[c.display_snp] = c;
+            }
+            const peaks = Object.values(peaksBySnp);
+
+            const buildPolygon = (pxStart, pxEnd, chrPeaks, bpToPx, halfWidth) => {
+                const towers = chrPeaks.map(p => ({
+                    x: bpToPx(p.bp),
+                    lp: Math.min(-Math.log10(p.min_p), maxLp),
+                }));
+                const xs = [];
+                for (let x = pxStart; x < pxEnd; x += 0.5) xs.push(x);
+                xs.push(pxEnd);
+                towers.forEach(t => xs.push(t.x));
+                xs.sort((a, b) => a - b);
+
+                const points = xs.map(x => {
+                    // Noise floor stays under the suggestive line (lp 4) so it never looks like an extra hit
+                    let lp = 1 + Math.random() ** 2 * 2.5;
+                    for (const t of towers) {
+                        const d = Math.abs(x - t.x) / halfWidth;
+                        if (d === 0) {
+                            lp = Math.max(lp, t.lp);
+                        } else if (d < 1) {
+                            lp = Math.max(lp, t.lp * (1 - d) ** 2 * (0.7 + 0.3 * Math.random()));
+                        }
+                    }
+                    return `${x.toFixed(2)},${lpToY(lp).toFixed(2)}`;
+                });
+
+                return `<polygon points="${pxStart},${svgHeight} ${points.join(" ")} ${pxEnd},${svgHeight}" style="fill: #7F7F7F; stroke: #7F7F7F; stroke-width: 0.5;" />`;
+            };
+            const wrapSvg = content =>
+                `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${svgWidth} ${svgHeight}">${content}</svg>`;
+
+            const fullPolygons = [];
+            const chromosomes = {};
+            for (const chr of metadata.x_axis) {
+                const chrPeaks = peaks.filter(p => p.chr == chr.CHR);
+                const chrLength = chr.bp_end - chr.bp_start;
+                // Same x positions as renderFullView and renderChromosomeView use for the circles
+                fullPolygons.push(
+                    buildPolygon(
+                        chr.pixel_start,
+                        chr.pixel_end,
+                        chrPeaks,
+                        bp => chr.pixel_start + (bp / chrLength) * (chr.pixel_end - chr.pixel_start),
+                        7
+                    )
+                );
+                chromosomes[`chr${chr.CHR}`] = wrapSvg(
+                    buildPolygon(0, svgWidth, chrPeaks, bp => (bp / chrLength) * svgWidth, 14)
+                );
+            }
+
+            return { full: wrapSvg(fullPolygons.join("")), chromosomes };
         },
 
         async getSvgData(traitId) {
             this.svgAssetsMissing = false;
             if (this.userUpload) {
-                this.svgs = {
-                    metadata: null,
-                    full: null,
-                    chromosomes: {},
-                };
+                const metadata = this.buildSyntheticManhattanMetadata();
+                this.svgs = { metadata, ...this.buildSyntheticManhattanSvgs(metadata) };
                 return;
             }
 
@@ -595,7 +690,7 @@ export default function trait() {
 
         initTraitGraph() {
             this.filterDataForGraphs();
-            if (this.userUpload) return;
+            if (this.userUpload && !this.showResults) return;
             const chartContainer = document.getElementById("trait-chart");
             graphTransformations.initGraph(chartContainer, this.data, this.errorMessage, () => this.getTraitGraph());
         },
@@ -640,8 +735,11 @@ export default function trait() {
                         // Check if this is a rare variant group (no coloc_group_id)
                         const isRareVariantGroup = group.some(entry => !entry.coloc_group_id);
 
-                        // First try to find a study with matching trait_id
-                        let study = group.find(s => s.trait_id === traitId);
+                        // First try to find a study with matching trait_id. Upload rows have no trait_id,
+                        // so match the upload's own row by source + gwas_upload_id instead
+                        let study = self.userUpload
+                            ? group.find(s => s.source === "upload" && s.gwas_upload_id === traitId)
+                            : group.find(s => s.trait_id === traitId);
                         // For rare variants, if no matching trait_id found, use the first study
                         // (groups are already filtered to be related to the current trait)
                         if (!study && isRareVariantGroup && group.length > 0) {

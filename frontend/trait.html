@@ -158,7 +158,8 @@
                 </div>
 
                 <!-- Graph and options -->
-                <div class="columns mt-0 mb-0 pb-0" x-show="showResults">
+                <!-- :class rather than x-show, as x-show reveals a frame late and the upload graph would draw at 0 width -->
+                <div class="columns mt-0 mb-0 pb-0" :class="{ 'is-hidden': !showResults }">
                     <div class="column pb-0 mb-0" :class="userUpload ? 'is-12' : 'is-10'">
                         <p
                             class="is-size-7 has-text-grey has-text-centered mb-2"
@@ -166,6 +167,10 @@
                         >
                             Manhattan background images are not available for this trait (e.g. rare-variant GWAS). The
                             plot below shows colocalisation and rare-variant points on the same genome layout
+                        </p>
+                        <p class="is-size-7 has-text-grey has-text-centered mb-2" x-show="userUpload">
+                            Peaks are illustrative: each is drawn at the lead SNP p-value of a colocalising locus, not
+                            from the full summary statistics
                         </p>
                         <div x-model="initTraitGraph" id="trait-chart"></div>
                     </div>
