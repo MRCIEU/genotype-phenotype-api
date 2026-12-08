@@ -99,7 +99,6 @@ jobs:
         echo "GA4_API_SECRET=${GA4_API_SECRET}" >> .env.backend
         echo "OCI_BUCKET_NAME=${OCI_BUCKET_NAME}" >> .env.backend
         echo "OCI_NAMESPACE=${OCI_NAMESPACE}" >> .env.backend
-        cp frontend/.env.prod .env.frontend
 
-        FILES="docker-swarm.yml .env.backend .env.frontend scripts/*"
+        FILES="docker-swarm.yml .env.backend scripts/*"
         scp -i ~/.ssh/oracle_gpmap.key $FILES opc@${ORACLE_SERVER}:/home/opc/genotype-phenotype-api/
