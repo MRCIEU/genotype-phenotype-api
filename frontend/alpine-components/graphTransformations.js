@@ -2,6 +2,7 @@ import Alpine from "alpinejs";
 import constants from "./constants.js";
 import * as d3 from "d3";
 import graphTransformations from "./graphTransformations.js";
+import manhattanGraph from "./manhattanGraph.js";
 
 const DEFAULT_STUDY_P_VALUE = 0.00000005; // 5e-8
 const RELAXED_STUDY_P_VALUE = 0.00015; // 1.5e-4
@@ -118,6 +119,19 @@ export default {
         });
 
         return Object.fromEntries(groupedData);
+    },
+
+    /**
+     * Lowest min_p per display_snp over the rows that includeRow accepts. Used to apply the study p-value per
+     * group rather than per row, so a strong result isn't dropped when all its partner traits are weaker.
+     */
+    minPBySnp(rows, includeRow = () => true) {
+        const minPBySnp = {};
+        for (const row of rows) {
+            if (!includeRow(row) || row.min_p == null) continue;
+            minPBySnp[row.display_snp] = Math.min(minPBySnp[row.display_snp] ?? Infinity, row.min_p);
+        }
+        return minPBySnp;
     },
 
     handleColocGroupClick(displaySnp, variantType) {
@@ -304,32 +318,56 @@ export default {
         const container = document.getElementById("coloc-by-position-chart");
         container.innerHTML = "";
 
+        const genes = genesInRegion.filter(gene => gene.minMbp <= this.maxMbp && gene.maxMbp >= this.minMbp);
+        const geneLevels = assignGeneLevels(genes).length;
+
+        const geneTrackMargin = { top: 40, height: 20 };
         const graphConstants = {
             width: container.clientWidth,
-            outerMargin: { top: 90, right: 60, bottom: 150, left: 60 },
-            geneTrackMargin: { top: 40, height: 20 },
+            // The gene track sits below the x-axis, so the bottom margin grows with its number of rows
+            outerMargin: {
+                top: 45,
+                right: 60,
+                bottom: geneTrackMargin.top + geneLevels * (geneTrackMargin.height + 5) + 50,
+                left: 80,
+            },
+            geneTrackMargin,
         };
         const innerWidth = graphConstants.width - graphConstants.outerMargin.left - graphConstants.outerMargin.right;
+        const innerHeight = 300;
+        const totalWidth = graphConstants.width;
+        const totalHeight = graphConstants.outerMargin.top + innerHeight + graphConstants.outerMargin.bottom;
 
+        // On the gene page a circle's height is the lowest p of the gene's own rows, as gene or situated gene (as the
+        // trait page uses the trait's own row, and matching gene.js's p-value filter), falling back to the whole
+        // group's lowest p. The region page has no focus gene.
+        const geneId = this.data.gene ? parseInt(this.data.gene.id) : null;
         const snpGroups = Object.entries(this.filteredData.groupedResults).map(([snp, studies]) => {
             const variant = this.data.variants.find(variant => variant.display_snp === snp);
+            const ownStudies =
+                geneId !== null
+                    ? studies.filter(s => parseInt(s.gene_id) === geneId || parseInt(s.situated_gene_id) === geneId)
+                    : [];
+            const pValues = (ownStudies.length > 0 ? ownStudies : studies)
+                .filter(s => s.min_p != null)
+                .map(s => s.min_p);
+            const minP = Math.min(...pValues);
+            let lp = 0;
+            if (minP === 0) {
+                lp = 300;
+            } else if (Number.isFinite(minP)) {
+                lp = -Math.log10(minP);
+            }
             return {
                 snp,
                 studies,
                 variant: variant,
                 bp: variant ? variant.bp / 1000000 : 0,
+                lp,
             };
         });
 
         const xScale = d3.scaleLinear().domain([this.minMbp, this.maxMbp]).nice().range([0, innerWidth]);
-
-        // Prepare SNP groups with position data first
-        const { positionedGroups, numLevels } = assignCircleLevels(snpGroups, xScale);
-        const dynamicHeight = Math.max(numLevels * 16, 350);
-
-        const innerHeight = dynamicHeight - graphConstants.outerMargin.top - graphConstants.outerMargin.bottom;
-        const totalWidth = graphConstants.width;
-        const totalHeight = dynamicHeight;
 
         // Create a container div to hold both Canvas and SVG
         const containerDiv = d3
@@ -380,6 +418,54 @@ export default {
             .append("g")
             .attr("transform", `translate(${graphConstants.outerMargin.left},${graphConstants.outerMargin.top})`);
 
+        // Fake peaks go first so the axes draw over them; filled in once the circle positions are known
+        const peaksGroup = plotGroup.append("g").attr("class", "fake-peaks");
+
+        // Y-axis and reference lines, shared with the trait page
+        const yAxisMeta = manhattanGraph.lpYAxis(
+            Math.min(Math.max(Math.ceil(Math.max(0, ...snpGroups.map(g => g.lp)) * 1.05), 10), 300)
+        );
+        const { lpToY, maxLp } = manhattanGraph.drawLpAxis(plotGroup, yAxisMeta, innerWidth, innerHeight, textColor);
+
+        // Prepare circle data for Canvas rendering
+        const canvasCircles = snpGroups.map(d => {
+            const baseRadius = 2;
+            const radius =
+                d.studies.length > 0 ? Math.min(baseRadius + Math.sqrt(d.studies.length) * 1.5, 10) : baseRadius;
+            const x = xScale(d.bp);
+            // Clipped circles are nudged below the top of the axis, as on the trait page
+            let y = lpToY(Math.min(d.lp, maxLp));
+            if (d.lp > maxLp) {
+                y = y + 8;
+            }
+
+            return {
+                ...d,
+                x,
+                y,
+                radius,
+                fillColor: graphTransformations.getResultColorType(d.studies[0].type),
+            };
+        });
+
+        // Only common (coloc) circles get a fake peak; rare circles float at their p-value, as on the trait page.
+        // No noise floor here, as QTLs have a lot of missing data so a genome-wide-style floor would mislead
+        const towers = canvasCircles
+            .filter(c => c.studies[0].type === "coloc")
+            .map(c => ({ x: c.x, lp: Math.min(c.lp, maxLp) }));
+        peaksGroup.html(
+            manhattanGraph.fakePeaksPolygon({
+                pxStart: 0,
+                pxEnd: innerWidth,
+                towers,
+                lpToY,
+                baselineY: innerHeight,
+                halfWidth: 12,
+                seed: 1,
+                showFloor: false,
+            })
+        );
+
         // Draw the x-axis to SVG
         const xAxisGroup = plotGroup
             .append("g")
@@ -394,40 +480,6 @@ export default {
             .attr("dy", ".15em")
             .attr("transform", "rotate(-65)");
         xAxisGroup.selectAll("line, path").style("stroke", textColor);
-
-        // Function to detect overlaps and assign vertical levels to SNP circles
-        function assignCircleLevels(snpGroups, xScale) {
-            let levels = [];
-            snpGroups.forEach(group => {
-                let level = 0;
-                const baseRadius = 2;
-                const radius =
-                    group.studies.length > 0
-                        ? Math.min(baseRadius + Math.sqrt(group.studies.length) * 1.7, 10)
-                        : baseRadius;
-                const positionPx = xScale(group.bp);
-
-                while (true) {
-                    const hasOverlap = levels[level]?.some(existing => {
-                        const existingRadius =
-                            existing.studies.length > 0
-                                ? Math.min(baseRadius + Math.sqrt(existing.studies.length) * 1.7, 10)
-                                : baseRadius;
-                        const existingPx = xScale(existing.bp);
-                        const distancePx = Math.abs(existingPx - positionPx);
-                        return distancePx < radius + existingRadius;
-                    });
-
-                    if (!hasOverlap) {
-                        if (!levels[level]) levels[level] = [];
-                        levels[level].push({ ...group, level });
-                        break;
-                    }
-                    level++;
-                }
-            });
-            return { positionedGroups: levels.flat(), numLevels: levels.length };
-        }
 
         // Function to detect overlaps and assign vertical levels to gene rectangles
         function assignGeneLevels(genes) {
@@ -452,45 +504,13 @@ export default {
         }
 
         function renderLegend() {
-            const legendWidth = 120;
-            const legendHeight = 20;
-            const legendX = graphConstants.outerMargin.left + innerWidth - legendWidth;
-            const legendY = graphConstants.outerMargin.top - 10;
-
-            ctx.save();
-            ctx.translate(legendX, legendY);
-
-            // Draw legend border
-            ctx.strokeStyle = "#bbb";
-            ctx.lineWidth = 1;
-            ctx.strokeRect(-8, -10, legendWidth, legendHeight);
-
-            // Common variant legend item
-            ctx.beginPath();
-            ctx.arc(0, 0, 5, 0, 2 * Math.PI);
-            ctx.fillStyle = constants.colors.dataTypes.common;
-            ctx.fill();
-            ctx.strokeStyle = "#fff";
-            ctx.lineWidth = 1;
-            ctx.stroke();
-
-            ctx.fillStyle = textColor;
-            ctx.font = "12px Arial";
-            ctx.textAlign = "left";
-            ctx.fillText("Common", 10, 4);
-
-            // Rare variant legend item
-            ctx.beginPath();
-            ctx.arc(70, 0, 5, 0, 2 * Math.PI);
-            ctx.fillStyle = constants.colors.dataTypes.rare;
-            ctx.fill();
-            ctx.strokeStyle = "#fff";
-            ctx.stroke();
-
-            ctx.fillStyle = textColor;
-            ctx.fillText("Rare", 80, 4);
-
-            ctx.restore();
+            // Legend sits above the plot so it doesn't cover circles clipped at the top of the axis
+            manhattanGraph.drawLegend(
+                ctx,
+                graphConstants.outerMargin.left + innerWidth,
+                graphConstants.outerMargin.top - 25,
+                textColor
+            );
 
             // X-axis label
             plotGroup
@@ -547,23 +567,6 @@ export default {
                     .on("click", () => self.removeDisplayFilters());
             }
         }
-
-        // Prepare circle data for Canvas rendering
-        const canvasCircles = positionedGroups.map(d => {
-            const baseRadius = 2;
-            const radius =
-                d.studies.length > 0 ? Math.min(baseRadius + Math.sqrt(d.studies.length) * 1.5, 10) : baseRadius;
-            const x = xScale(d.bp);
-            const y = innerHeight - d.level * (radius * 1.8) - 10;
-
-            return {
-                ...d,
-                x,
-                y,
-                radius,
-                fillColor: graphTransformations.getResultColorType(d.studies[0].type),
-            };
-        });
 
         let highlightedCircle = null;
 
@@ -660,9 +663,7 @@ export default {
         });
 
         const geneTrackY = innerHeight + graphConstants.geneTrackMargin.top;
-        const genes = genesInRegion.filter(gene => gene.minMbp <= this.maxMbp && gene.maxMbp >= this.minMbp);
 
-        assignGeneLevels(genes);
         // Recede non-focus genes on the gene page (`focus` set in gene.js). Region view has no focus — keep full palette.
         const hasFocusGene = genes.some(g => g.focus);
         const otherGeneFill = "#c6c6cc";

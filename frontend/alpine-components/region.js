@@ -95,9 +95,11 @@ export default function region() {
             const graphOptions = Alpine.store("graphOptionStore");
             const selectedCategories = graphTransformations.selectedTraitCategories(graphOptions);
 
-            this.filteredData.colocs = this.data.coloc_groups.filter(coloc => {
+            // The region page has no gene or trait of interest, so the study p-value applies to each group's strongest
+            // row (after the other filters): a group passes when its lowest p passes, and keeps its other traits even
+            // when they're weaker, so a strong result isn't dropped when all its partner traits are weaker
+            const colocs = this.data.coloc_groups.filter(coloc => {
                 let graphOptionFilters =
-                    coloc.min_p <= graphOptions.pValue &&
                     (graphOptions.includeTrans ? true : coloc.cis_trans !== "trans") &&
                     (graphOptions.traitType === "all"
                         ? true
@@ -114,9 +116,14 @@ export default function region() {
 
                 return graphOptionFilters && categoryFilters;
             });
+            const colocMinP = graphTransformations.minPBySnp(colocs);
+            this.filteredData.colocs = colocs.filter(
+                coloc => (colocMinP[coloc.display_snp] ?? coloc.min_p) <= graphOptions.pValue
+            );
 
+            const rareMinP = graphTransformations.minPBySnp(this.data.rare_results);
             this.filteredData.rare = this.data.rare_results.filter(rare => {
-                let graphOptionFilters = rare.min_p <= graphOptions.pValue;
+                let graphOptionFilters = (rareMinP[rare.display_snp] ?? rare.min_p) <= graphOptions.pValue;
                 return graphOptionFilters;
             });
 
