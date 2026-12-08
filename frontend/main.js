@@ -4,6 +4,7 @@ import "bulma-slider/dist/css/bulma-slider.min.css";
 import "bulma-divider/dist/css/bulma-divider.min.css";
 import "./assets/css/custom.css";
 
+import * as Sentry from "@sentry/browser";
 import Alpine from "alpinejs";
 import about from "./alpine-components/about.js";
 import gene from "./alpine-components/gene.js";
@@ -32,13 +33,22 @@ customElements.define("pipeline-summary", PipelineSummary);
 customElements.define("results-table", ResultsTable);
 customElements.define("r-package-modal", RPackageModal);
 
-// import * as Sentry from "@sentry/browser";
-// if (!import.meta.env.VITE_DEBUG === 'true') {
-//     Sentry.init({
-//         dsn: import.meta.env.VITE_SENTRY_DSN,
-//         tracesSampleRate: 1.0,
-//     });
-// }
+// VITE_SENTRY_DSN and VITE_SENTRY_RELEASE are baked in at build time (Docker build args from CI).
+// Without a DSN the SDK stays disabled
+if (import.meta.env.VITE_DEBUG !== "true") {
+    Sentry.init({
+        dsn: import.meta.env.VITE_SENTRY_DSN,
+        release: import.meta.env.VITE_SENTRY_RELEASE,
+        beforeSend(event, hint) {
+            // Alpine attaches the failing expression to errors it rethrows, which Sentry doesn't capture by default
+            const alpineExpression = hint.originalException?.expression;
+            if (alpineExpression) {
+                event.extra = { ...event.extra, alpineExpression };
+            }
+            return event;
+        },
+    });
+}
 const graphOptions = {
     colocType: "strong",
     pValue: 0.00000005,

@@ -1,6 +1,8 @@
 import { resolve } from "path";
 import { defineConfig } from "vite";
 import { readdirSync, statSync } from "fs";
+import { env } from "process";
+import { sentryVitePlugin } from "@sentry/vite-plugin";
 
 function findHtmlFiles(dir, baseDir = dir) {
     const files = {};
@@ -46,4 +48,20 @@ export default defineConfig({
             input: htmlFiles,
         },
     },
+    plugins: [
+        // Uploads source maps to Sentry for readable stack traces. Only runs when SENTRY_AUTH_TOKEN is set (CI builds)
+        sentryVitePlugin({
+            org: "university-of-bristol-sj",
+            project: "genotype-phenotype-frontend",
+            authToken: env.SENTRY_AUTH_TOKEN,
+            disable: !env.SENTRY_AUTH_TOKEN,
+            release: {
+                name: env.VITE_SENTRY_RELEASE,
+                // The Docker build context excludes .git, so commits can't be read
+                setCommits: false,
+            },
+            // Warn instead of failing the build, so a Sentry outage or bad token doesn't block deploys
+            errorHandler: err => console.warn(err),
+        }),
+    ],
 });

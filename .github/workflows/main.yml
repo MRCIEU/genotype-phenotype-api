@@ -70,6 +70,11 @@ jobs:
       with:
         context: frontend
         push: true
+        build-args: |
+          VITE_SENTRY_DSN=${{ secrets.SENTRY_DSN_FRONTEND }}
+          VITE_SENTRY_RELEASE=${{ github.sha }}
+        secrets: |
+          "sentry_auth_token=${{ secrets.SENTRY_AUTH_TOKEN }}"
         tags: |
           mrcieu/genotype-phenotype-frontend:latest
           mrcieu/genotype-phenotype-frontend:${{ github.sha }}

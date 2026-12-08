@@ -10,7 +10,14 @@ COPY package*.json ./
 RUN npm install
 COPY . .
 
-RUN npm run build
+# Vite bakes VITE_* env vars into the bundle at build time, so Sentry config comes in as build args
+ARG VITE_SENTRY_DSN
+ARG VITE_SENTRY_RELEASE
+
+# The Sentry auth token (source map upload) is a BuildKit secret so it isn't kept in the image or its history.
+# Without it (local builds) the upload is skipped
+RUN --mount=type=secret,id=sentry_auth_token \
+    SENTRY_AUTH_TOKEN="$(cat /run/secrets/sentry_auth_token 2>/dev/null)" npm run build
 
 FROM nginx:alpine
 
