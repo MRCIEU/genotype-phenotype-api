@@ -340,7 +340,9 @@ export default {
 
         // On the gene page a circle's height is the lowest p of the gene's own rows, as gene or situated gene (as the
         // trait page uses the trait's own row, and matching gene.js's p-value filter), falling back to the whole
-        // group's lowest p. The region page has no focus gene.
+        // group's lowest p. The region page has no focus gene, so a circle's height is the group's second-lowest p:
+        // the strength at which at least two traits share the signal. This stops a single very strong row (often a
+        // methylation p of 0) from pinning the circle to the top of the axis.
         const geneId = this.data.gene ? parseInt(this.data.gene.id) : null;
         const snpGroups = Object.entries(this.filteredData.groupedResults).map(([snp, studies]) => {
             const variant = this.data.variants.find(variant => variant.display_snp === snp);
@@ -351,12 +353,15 @@ export default {
             const pValues = (ownStudies.length > 0 ? ownStudies : studies)
                 .filter(s => s.min_p != null)
                 .map(s => s.min_p);
-            const minP = Math.min(...pValues);
+            let heightP = Math.min(...pValues);
+            if (geneId === null && pValues.length > 1) {
+                heightP = pValues.sort((a, b) => a - b)[1];
+            }
             let lp = 0;
-            if (minP === 0) {
+            if (heightP === 0) {
                 lp = 300;
-            } else if (Number.isFinite(minP)) {
-                lp = -Math.log10(minP);
+            } else if (Number.isFinite(heightP)) {
+                lp = -Math.log10(heightP);
             }
             return {
                 snp,

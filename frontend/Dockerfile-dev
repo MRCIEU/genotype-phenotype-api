@@ -7,4 +7,6 @@ RUN npm install --force --platform=linux --arch=x64
 COPY . .
 
 EXPOSE 5173
-CMD ["npm", "run", "dev", "--", "--host"] 
+# docker-compose keeps the /app/node_modules volume from the previous container, which hides the packages installed
+# above, so sync it with package-lock.json on start. --no-save stops it writing to the bind-mounted package files
+CMD ["sh", "-c", "npm install --no-save --no-audit --no-fund --force --platform=linux --arch=x64 && npm run dev -- --host"]
