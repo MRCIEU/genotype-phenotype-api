@@ -45,9 +45,18 @@ export default function snp() {
                 }
 
                 const svgsUrl = `${constants.assetBaseUrl}/groups/coloc_group_${colocGroupId}_svgs.zip`;
-                const zipResponse = await fetch(svgsUrl);
-                const zipBlob = await zipResponse.blob();
-                this.svgZips[colocGroupId] = await JSZip.loadAsync(zipBlob);
+                try {
+                    const zipResponse = await fetch(svgsUrl);
+                    if (!zipResponse.ok) throw new Error(`HTTP ${zipResponse.status}`);
+                    const zipBlob = await zipResponse.blob();
+                    this.svgZips[colocGroupId] = await JSZip.loadAsync(zipBlob);
+                } catch (error) {
+                    // Missing or unreadable zip: skip this group's plots rather than stopping the other groups.
+                    // Stored as null so the store watcher doesn't refetch it on every store update
+                    console.warn(`Could not load SVG zip for coloc group ${colocGroupId}:`, error);
+                    this.svgZips[colocGroupId] = null;
+                    continue;
+                }
 
                 const entries = Object.entries(this.svgZips[colocGroupId].files);
                 for (let i = 0; i < Math.min(entries.length, initialSvgLoadNumber); i++) {

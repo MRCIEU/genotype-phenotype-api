@@ -160,7 +160,7 @@
                                 in high LD (r² ≥ 0.9) do have results:
                             </p>
                             <div class="tags are-medium is-centered">
-                                <template x-for="proxy in data.ld_proxy_variants" :key="proxy.id">
+                                <template x-for="proxy in data?.ld_proxy_variants ?? []" :key="proxy.id">
                                     <a
                                         :href="`variant.html?id=${proxy.id}`"
                                         class="tag is-info is-light"

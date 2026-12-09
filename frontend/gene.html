@@ -90,17 +90,22 @@
                     <div class="column is-10">
                         <div class="is-divider mt-0 mb-2"></div>
                         <h4 class="title is-3 has-text-centered mb-0">
-                            Colocalization Groups for <span x-text="geneName"></span> by Position
+                            Colocalization Groups for <span x-text="geneName"></span>
+                            <span x-text="$store.graphOptionStore.includeTrans ? 'Genome-wide' : 'by Position'"></span>
                         </h4>
                         <p class="is-size-7 has-text-centered">
                             Displays colocalization groups that are annotated by a QTL, or within the BP range of the
                             gene
                         </p>
+                        <p class="is-size-7 has-text-grey has-text-centered">
+                            Peaks are illustrative: drawn at each colocalisation group's p-value, not from summary
+                            statistics
+                        </p>
                         <div x-model="initColocByPositionGraph" id="coloc-by-position-chart"></div>
                     </div>
 
                     <div class="column is-2">
-                        <graph-options show-include-trans="false" show-phenotype="false"></graph-options>
+                        <graph-options show-phenotype="false"></graph-options>
                     </div>
                 </div>
 

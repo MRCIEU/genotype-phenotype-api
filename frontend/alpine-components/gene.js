@@ -3,6 +3,9 @@ import { stringify } from "flatted";
 import constants from "./constants.js";
 import downloads from "./downloads.js";
 import graphTransformations from "./graphTransformations.js";
+import manhattanGraph from "./manhattanGraph.js";
+import genomeGraph from "./genomeGraph.js";
+import defaultManhattanMetadata from "../assets/images/traits/gwas_metadata.json";
 
 export default function gene() {
     return {
@@ -17,6 +20,8 @@ export default function gene() {
             studies: null,
         },
         displayFilters: {
+            view: "full",
+            chr: null,
             candidateSnp: null,
             traitName: null,
             gene: null,
@@ -38,10 +43,50 @@ export default function gene() {
         totalRareGroups: 0,
         errorMessage: null,
         rPackageModalOpen: false,
+        cisData: null,
+        transData: null,
+        transLoading: false,
 
         async loadData() {
             const geneId = new URLSearchParams(location.search).get("id");
             document.title = "GPMap: " + geneId;
+
+            // Trans results make the response several times bigger, so they're only fetched the first time
+            // "Include Trans Markers" is ticked. Both responses are kept and swapped on toggle: filtering the trans
+            // rows out of the trans response doesn't give the cis view, as its trans groups bring along partner rows
+            // that are cis (for other genes) or phenotypes
+            this.$watch("$store.graphOptionStore.includeTrans", async includeTrans => {
+                this.displayFilters.view = "full";
+                this.displayFilters.chr = null;
+                if (!includeTrans) {
+                    if (this.cisData) this.data = this.cisData;
+                    return;
+                }
+                if (this.transData) {
+                    this.data = this.transData;
+                    return;
+                }
+                if (this.transLoading) return;
+
+                this.transLoading = true;
+                try {
+                    const response = await fetch(constants.apiUrl + "/genes/" + geneId + "?include_trans=true");
+                    if (!response.ok) {
+                        this.errorMessage = `Failed to load trans results for gene: ${geneId}. Please try again later.`;
+                        return;
+                    }
+                    this.data = await response.json();
+                    this.transformDataForGraphs();
+                    this.transData = this.data;
+                    // Unticked again while the trans results were loading
+                    if (!Alpine.store("graphOptionStore").includeTrans) this.data = this.cisData;
+                } catch (error) {
+                    console.error("Error loading trans data:", error);
+                } finally {
+                    this.transLoading = false;
+                }
+            });
+
             try {
                 const response = await fetch(constants.apiUrl + "/genes/" + geneId + "?include_trans=false");
                 if (!response.ok) {
@@ -51,6 +96,7 @@ export default function gene() {
                 }
                 this.data = await response.json();
                 this.transformDataForGraphs();
+                this.cisData = this.data;
             } catch (error) {
                 console.error("Error loading data:", error);
             }
@@ -106,9 +152,19 @@ export default function gene() {
             const graphOptions = Alpine.store("graphOptionStore");
             const selectedCategories = graphTransformations.selectedTraitCategories(graphOptions);
 
+            // The study p-value applies to the gene of interest: a group passes when the lowest p among its rows
+            // for this gene (as gene or situated gene) passes, and keeps its other traits even when they're weaker.
+            // Filtering row by row would drop e.g. a strong pQTL whose partner traits are all weaker, as the group
+            // is left with only one trait. Groups without a row for this gene keep the row-by-row filter
+            const isGeneOfInterest = row => this.isGeneOfInterest(row);
+            const colocGeneMinP = graphTransformations.minPBySnp(this.data.coloc_groups, isGeneOfInterest);
+            const rareGeneMinP = graphTransformations.minPBySnp(this.data.rare_results, isGeneOfInterest);
+            // Only the zoomed-in chromosome when one is selected in the trans genome view (as on the trait page)
+            const inDisplayedChr = row => this.displayFilters.chr === null || row.chr == this.displayFilters.chr;
+
             this.filteredData.coloc_groups = this.data.coloc_groups.filter(coloc => {
                 let graphOptionFilters =
-                    coloc.min_p <= graphOptions.pValue &&
+                    (colocGeneMinP[coloc.display_snp] ?? coloc.min_p) <= graphOptions.pValue &&
                     (graphOptions.includeTrans ? true : coloc.cis_trans !== "trans") &&
                     (graphOptions.traitType === "all"
                         ? true
@@ -124,12 +180,12 @@ export default function gene() {
                         selectedCategories.has(coloc.trait_category) || coloc.gene_id === this.data.gene.id;
                 }
 
-                return graphOptionFilters && categoryFilters;
+                return graphOptionFilters && categoryFilters && inDisplayedChr(coloc);
             });
 
             this.filteredData.rare = this.data.rare_results.filter(rare => {
-                let graphOptionFilters = rare.min_p <= graphOptions.pValue;
-                return graphOptionFilters;
+                let graphOptionFilters = (rareGeneMinP[rare.display_snp] ?? rare.min_p) <= graphOptions.pValue;
+                return graphOptionFilters && inDisplayedChr(rare);
             });
 
             this.filteredData.studies = this.data.study_extractions.filter(study => {
@@ -199,6 +255,10 @@ export default function gene() {
             );
         },
 
+        isGeneOfInterest(row) {
+            return row.gene_id === this.data.gene.id || row.situated_gene_id === this.data.gene.id;
+        },
+
         get geneName() {
             return new URLSearchParams(location.search).get("id");
         },
@@ -228,6 +288,8 @@ export default function gene() {
         removeDisplayFilters() {
             this.downloadClicked = false;
             this.displayFilters = {
+                view: "full",
+                chr: null,
                 traitName: null,
                 candidateSnp: null,
                 gene: null,
@@ -377,7 +439,66 @@ export default function gene() {
         },
 
         getColocByPositionGraph() {
-            graphTransformations.colocByPositionGraph.bind(this)();
+            if (!Alpine.store("graphOptionStore").includeTrans) {
+                graphTransformations.colocByPositionGraph.bind(this)();
+            } else if (!this.transData) {
+                document.getElementById("coloc-by-position-chart").innerHTML =
+                    '<progress class="progress is-large is-info" max="100">60%</progress>';
+            } else {
+                this.getGeneGenomeGraph();
+            }
+        },
+
+        /**
+         * Trans view: the trait page's 22-chromosome layout, with fake peaks under the common circles and the gene
+         * itself highlighted.
+         */
+        getGeneGenomeGraph() {
+            const chartContainer = document.getElementById("coloc-by-position-chart");
+            chartContainer.innerHTML = "";
+
+            const metadata = structuredClone(defaultManhattanMetadata);
+
+            // One circle per group, at the lowest p of the gene's own rows (as gene or situated gene), falling back
+            // to the group's lowest p - the same rule as the cis view and the p-value filter
+            const groups = [
+                ...Object.values(this.filteredData.groupedColocs),
+                ...Object.values(this.filteredData.groupedRare),
+            ];
+            const circleData = groups
+                .map(group => {
+                    const ownRows = group.filter(row => this.isGeneOfInterest(row));
+                    const pRows = (ownRows.length > 0 ? ownRows : group).filter(row => row.min_p != null);
+                    return {
+                        ...(ownRows[0] ?? group[0]),
+                        min_p: Math.min(...pRows.map(row => row.min_p)),
+                        _group: group,
+                    };
+                })
+                // genomeGraph only lays out the chromosomes in the metadata (1-22)
+                .filter(circle => metadata.x_axis.some(chr => chr.CHR == circle.chr));
+
+            // p = 0 gives Infinity, which caps the axis at 300
+            const highestLp = Math.max(0, ...circleData.map(circle => -Math.log10(circle.min_p)));
+            metadata.y_axis = manhattanGraph.lpYAxis(Math.min(Math.max(Math.ceil(highestLp * 1.05), 10), 300));
+
+            // Only common (coloc) circles get a fake peak, and no noise floor, as in the cis view
+            const peaks = circleData
+                .filter(circle => circle.coloc_group_id)
+                .map(circle => ({ chr: circle.chr, bp: circle.bp, lp: -Math.log10(circle.min_p) }));
+
+            genomeGraph.draw({
+                container: chartContainer,
+                svgs: { metadata, ...manhattanGraph.fakeGenomeSvgs(metadata, peaks, { showFloor: false }) },
+                circleData,
+                component: this,
+                highlightRegion: {
+                    chr: this.data.gene.chr,
+                    start: this.data.gene.start,
+                    stop: this.data.gene.stop,
+                    label: this.data.gene.gene,
+                },
+            });
         },
     };
 }

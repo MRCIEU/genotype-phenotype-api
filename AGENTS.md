@@ -50,6 +50,7 @@ JavaScript (from `frontend/`, with nvm loaded):
 ## Coding Guidelines
 
 - Keep in mind that the API is publicly available, and is also used by the public R package gpmapr
+- If making changes to the website, keep in mind that dark mode needs to be supported too
 - Try to avoid breaking changes to the API if possible.  If a breaking change is made to the API, please explicity state it, as we need to mitigate and version bump the API.
 - Make minimal changes; do not refactor, extract, or reorganize files unless asked.
 - Follow the conventions and libraries already used in the file or repository.
