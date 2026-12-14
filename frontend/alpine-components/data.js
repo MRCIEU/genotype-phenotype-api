@@ -5,13 +5,17 @@ export default function data() {
         studySources: null,
 
         async loadData() {
-            const response = await fetch(constants.apiUrl + "/info/study_sources");
-            if (!response.ok) {
-                this.errorMessage = `Failed to load study sources. Please try again later.`;
-                console.log(this.errorMessage);
-                return;
+            try {
+                const response = await fetch(constants.apiUrl + "/info/study_sources");
+                if (!response.ok) {
+                    this.errorMessage = `Failed to load study sources. Please try again later.`;
+                    console.log(this.errorMessage);
+                    return;
+                }
+                this.studySources = await response.json();
+            } catch (error) {
+                console.error("Error loading data:", error);
             }
-            this.studySources = await response.json();
         },
 
         get getStudySources() {

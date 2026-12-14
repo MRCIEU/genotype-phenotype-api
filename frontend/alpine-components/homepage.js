@@ -70,8 +70,12 @@ export default function homepage() {
         },
 
         async loadGPMapMetadata() {
-            const response = await fetch(constants.apiUrl + "/info/gpmap_metadata");
-            this.gpmapMetadata = await response.json();
+            try {
+                const response = await fetch(constants.apiUrl + "/info/gpmap_metadata");
+                this.gpmapMetadata = await response.json();
+            } catch (error) {
+                console.error("Error loading data:", error);
+            }
         },
 
         async getVariantSearchResponse(variantText) {

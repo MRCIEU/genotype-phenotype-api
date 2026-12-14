@@ -10,8 +10,13 @@ function escapeHtml(text) {
 
 async function getTemplate() {
     if (templateCache) return templateCache;
-    const response = await fetch(TEMPLATE_URL);
-    templateCache = await response.text();
+    try {
+        const response = await fetch(TEMPLATE_URL);
+        templateCache = await response.text();
+    } catch (error) {
+        // A failed template fetch (offline, blocked network) can't be fixed from here, and the next render retries
+        console.warn("Could not load R package modal:", error);
+    }
     return templateCache;
 }
 
@@ -47,6 +52,7 @@ export class RPackageModal extends HTMLElement {
         const snippet = this.getAttribute("snippet") ?? this.snippet ?? "";
         const pythonSnippet = this.getAttribute("python-snippet") ?? this.pythonSnippet ?? "";
         const template = await getTemplate();
+        if (!template) return;
         const html = template
             .replace("{{MODAL_ACTIVE_CLASS}}", show ? "is-active" : "")
             .replace("{{SNIPPET}}", escapeHtml(snippet))

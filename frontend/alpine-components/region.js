@@ -41,6 +41,7 @@ export default function region() {
 
         async loadData() {
             const ldBlockId = new URLSearchParams(location.search).get("id");
+            // Only the request is inside the try, so a bug while processing the data isn't swallowed and reaches Sentry
             try {
                 const response = await fetch(constants.apiUrl + "/regions/" + ldBlockId);
                 if (!response.ok) {
@@ -49,11 +50,13 @@ export default function region() {
                     return;
                 }
                 this.data = await response.json();
-                document.title = "GPMap Region: " + this.regionName;
-                this.transformDataForGraphs();
             } catch (error) {
                 console.error("Error loading data:", error);
+                return;
             }
+
+            document.title = "GPMap Region: " + this.regionName;
+            this.transformDataForGraphs();
         },
 
         transformDataForGraphs() {
