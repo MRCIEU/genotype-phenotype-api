@@ -13,6 +13,9 @@ def test_get_version():
     version = response.json()
     assert version is not None
     assert version["version"] == get_settings().VERSION
+    # The test studies db was built before map versions were recorded
+    assert "map_version" in version
+    assert "git_sha" in version
 
 
 def test_get_gpmap_metadata():

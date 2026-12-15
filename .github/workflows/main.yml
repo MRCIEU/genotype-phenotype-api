@@ -56,14 +56,21 @@ jobs:
         username: ${{ secrets.DOCKER_USERNAME }}
         password: ${{ secrets.DOCKER_PASSWORD }}
 
+    - name: Read the API version
+      id: api_version
+      run: echo "version=$(grep -oP 'VERSION: str = "\K[^"]+' app/config.py)" >> $GITHUB_OUTPUT
+
     - name: Build and push API image
       uses: docker/build-push-action@v2
       with:
         context: .
         push: true
+        build-args: |
+          GIT_SHA=${{ github.sha }}
         tags: |
           mrcieu/genotype-phenotype-api:latest
           mrcieu/genotype-phenotype-api:${{ github.sha }}
+          mrcieu/genotype-phenotype-api:${{ steps.api_version.outputs.version }}
 
     - name: Build and push frontend image
       uses: docker/build-push-action@v2
@@ -78,6 +85,7 @@ jobs:
         tags: |
           mrcieu/genotype-phenotype-frontend:latest
           mrcieu/genotype-phenotype-frontend:${{ github.sha }}
+          mrcieu/genotype-phenotype-frontend:${{ steps.api_version.outputs.version }}
 
     - name: Deploy the stack to the api server(s)
       env:

@@ -86,6 +86,19 @@ Segmentation fault: If you are getting segmentation fault errors when building t
 
 strconv.Atoi: parsing "": invalid syntax: If you are getting this error, try running `docker system prune`, then rebuild and remove orphans: `docker-compose --profile all up --build --remove-orphans`
 
+## Running a specific GP map version locally
+
+The data behind the GP map is updated over time, and coloc group and rare result ids change between map versions. To reproduce results from an earlier map version, run that version on your own machine with [`scripts/gpmap_local.sh`](scripts/gpmap_local.sh). It needs Docker (with the compose plugin) and curl, and can be downloaded on its own:
+
+```bash
+curl -O https://raw.githubusercontent.com/MRCIEU/genotype-phenotype-api/main/scripts/gpmap_local.sh
+bash gpmap_local.sh --list
+bash gpmap_local.sh --map-version 1.0.0 --api-version 1.1.0
+bash gpmap_local.sh --map-version 1.0.0 --down
+```
+
+It downloads that map version's databases from the public `gp_map_public` bucket (`db/<map_version>/`), then starts the API (port 8000), the website (port 8080) and Redis. `/v1/info/version` reports the API version, the map version and the git SHA of the API build; record these with your results (`gpmapr::gpmap_version()`, `gpmappy.gpmap_version()`) so they can be passed back to the script. Run `bash gpmap_local.sh --help` for the other options. GWAS uploads don't work in a local copy.
+
 ## Production
 
 
