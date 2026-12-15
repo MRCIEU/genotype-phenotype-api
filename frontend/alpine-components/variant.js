@@ -62,6 +62,7 @@ export default function variant() {
         async loadData() {
             let variantId = new URLSearchParams(location.search).get("id");
 
+            // Only the request is inside the try, so a bug while processing the data isn't swallowed and reaches Sentry
             try {
                 const response = await fetch(
                     constants.apiUrl + "/variants/" + variantId + "?include_coloc_pairs=true&h4_threshold=0.5"
@@ -71,47 +72,48 @@ export default function variant() {
                     return;
                 }
                 this.data = await response.json();
-
-                document.title = "GPMap: " + this.getSNPName();
-
-                this.data.coloc_groups = this.data.coloc_groups.map(coloc => ({
-                    ...coloc,
-                    tissue: coloc.tissue ? coloc.tissue : "N/A",
-                    cis_trans: coloc.cis_trans ? coloc.cis_trans : "N/A",
-                    type: "coloc",
-                }));
-                this.data.coloc_groups.sort((a, b) => a.data_type.localeCompare(b.data_type));
-
-                // Prepare rare variant results (if any)
-                this.data.rare_results = (this.data.rare_results || []).map(rare => ({
-                    ...rare,
-                    tissue: rare.tissue ? rare.tissue : "N/A",
-                    cis_trans: rare.cis_trans ? rare.cis_trans : "N/A",
-                    data_type: rare.data_type || "Rare",
-                    type: "rare",
-                }));
-
-                graphTransformations.relaxStudyPValueIfNeeded(this.data.coloc_groups, this.data.rare_results);
-
-                const snpGraphStore = Alpine.store("snpGraphStore");
-                snpGraphStore.colocs = this.data.coloc_groups;
-                snpGraphStore.variant = this.data.variant;
-
-                if (this.data.coloc_groups?.length > 0 && this.data.coloc_groups[0].ld_block) {
-                    const ld_block = this.data.coloc_groups[0].ld_block;
-                    const ld_info = ld_block.split(/[/-]/);
-                    this.data.variant.min_bp = ld_info[2];
-                    this.data.variant.max_bp = ld_info[3];
-                } else if (this.data.variant.bp != null) {
-                    const windowBp = 500000;
-                    this.data.variant.min_bp = this.data.variant.bp - windowBp;
-                    this.data.variant.max_bp = this.data.variant.bp + windowBp;
-                }
-
-                this.filterDataForGraphs();
             } catch (error) {
                 console.error("Error loading data:", error);
+                return;
             }
+
+            document.title = "GPMap: " + this.getSNPName();
+
+            this.data.coloc_groups = this.data.coloc_groups.map(coloc => ({
+                ...coloc,
+                tissue: coloc.tissue ? coloc.tissue : "N/A",
+                cis_trans: coloc.cis_trans ? coloc.cis_trans : "N/A",
+                type: "coloc",
+            }));
+            this.data.coloc_groups.sort((a, b) => a.data_type.localeCompare(b.data_type));
+
+            // Prepare rare variant results (if any)
+            this.data.rare_results = (this.data.rare_results || []).map(rare => ({
+                ...rare,
+                tissue: rare.tissue ? rare.tissue : "N/A",
+                cis_trans: rare.cis_trans ? rare.cis_trans : "N/A",
+                data_type: rare.data_type || "Rare",
+                type: "rare",
+            }));
+
+            graphTransformations.relaxStudyPValueIfNeeded(this.data.coloc_groups, this.data.rare_results);
+
+            const snpGraphStore = Alpine.store("snpGraphStore");
+            snpGraphStore.colocs = this.data.coloc_groups;
+            snpGraphStore.variant = this.data.variant;
+
+            if (this.data.coloc_groups?.length > 0 && this.data.coloc_groups[0].ld_block) {
+                const ld_block = this.data.coloc_groups[0].ld_block;
+                const ld_info = ld_block.split(/[/-]/);
+                this.data.variant.min_bp = ld_info[2];
+                this.data.variant.max_bp = ld_info[3];
+            } else if (this.data.variant.bp != null) {
+                const windowBp = 500000;
+                this.data.variant.min_bp = this.data.variant.bp - windowBp;
+                this.data.variant.max_bp = this.data.variant.bp + windowBp;
+            }
+
+            this.filterDataForGraphs();
         },
 
         getSNPName() {

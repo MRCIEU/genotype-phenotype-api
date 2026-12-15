@@ -70,23 +70,28 @@ export default function gene() {
 
                 this.transLoading = true;
                 try {
-                    const response = await fetch(constants.apiUrl + "/genes/" + geneId + "?include_trans=true");
-                    if (!response.ok) {
-                        this.errorMessage = `Failed to load trans results for gene: ${geneId}. Please try again later.`;
+                    // Only the request is in the inner try, so a bug while processing the data reaches Sentry
+                    try {
+                        const response = await fetch(constants.apiUrl + "/genes/" + geneId + "?include_trans=true");
+                        if (!response.ok) {
+                            this.errorMessage = `Failed to load trans results for gene: ${geneId}. Please try again later.`;
+                            return;
+                        }
+                        this.data = await response.json();
+                    } catch (error) {
+                        console.error("Error loading trans data:", error);
                         return;
                     }
-                    this.data = await response.json();
                     this.transformDataForGraphs();
                     this.transData = this.data;
                     // Unticked again while the trans results were loading
                     if (!Alpine.store("graphOptionStore").includeTrans) this.data = this.cisData;
-                } catch (error) {
-                    console.error("Error loading trans data:", error);
                 } finally {
                     this.transLoading = false;
                 }
             });
 
+            // Only the request is inside the try, so a bug while processing the data isn't swallowed and reaches Sentry
             try {
                 const response = await fetch(constants.apiUrl + "/genes/" + geneId + "?include_trans=false");
                 if (!response.ok) {
@@ -95,11 +100,13 @@ export default function gene() {
                     return;
                 }
                 this.data = await response.json();
-                this.transformDataForGraphs();
-                this.cisData = this.data;
             } catch (error) {
                 console.error("Error loading data:", error);
+                return;
             }
+
+            this.transformDataForGraphs();
+            this.cisData = this.data;
         },
 
         transformDataForGraphs() {
@@ -278,7 +285,7 @@ export default function gene() {
         },
 
         get ldBlockId() {
-            return this.data && this.data.coloc_groups ? this.data.coloc_groups[0].ld_block_id : null;
+            return this.data?.coloc_groups?.[0]?.ld_block_id ?? null;
         },
 
         getTraitsToFilterBy() {

@@ -62,10 +62,12 @@ export default function trait() {
                 traitUrl = constants.apiUrl + "/gwas/" + traitId;
             }
 
+            // Only the request is inside the try, so a bug while processing the data isn't swallowed and reaches Sentry
+            let data;
             try {
                 const response = await fetch(traitUrl);
                 const bodyText = await response.text();
-                const data = this.tryParseJson(bodyText);
+                data = this.tryParseJson(bodyText);
                 if (!response.ok) {
                     this.errorMessage = `Failed to load data: ${response.status} ${response.statusText}`;
                     return;
@@ -75,17 +77,18 @@ export default function trait() {
                         "Failed to load data: server did not return JSON (check API URL and that the backend is running).";
                     return;
                 }
-
-                this.data = data;
-                await this.getSvgData(this.data.trait.id);
-
-                document.title = "GPMap: " + (this.userUpload ? this.data.trait.name : this.data.trait.trait_name);
-
-                this.transformDataForGraphs();
             } catch (error) {
                 console.error(error);
                 this.errorMessage = `Failed to load data: ${error.status} ${error.statusText}`;
+                return;
             }
+
+            this.data = data;
+            await this.getSvgData(this.data.trait.id);
+
+            document.title = "GPMap: " + (this.userUpload ? this.data.trait.name : this.data.trait.trait_name);
+
+            this.transformDataForGraphs();
         },
 
         transformDataForGraphs() {
@@ -291,8 +294,15 @@ export default function trait() {
             const metadataUrl = `${constants.assetBaseUrl}/traits/${assetTraitId}_metadata.json`;
             const svgsUrl = `${constants.assetBaseUrl}/traits/${assetTraitId}_svgs.zip`;
 
-            const metaResp = await fetch(metadataUrl);
-            const metaText = await metaResp.text();
+            let metaResp = null;
+            let metaText = "";
+            try {
+                metaResp = await fetch(metadataUrl);
+                metaText = await metaResp.text();
+            } catch (error) {
+                // Network failure: treated like missing assets below
+                console.warn("Could not load Manhattan metadata:", error);
+            }
             const metadata = this.tryParseJson(metaText);
             const metadataLooksValid =
                 metadata &&
@@ -301,7 +311,7 @@ export default function trait() {
                 metadata.y_axis &&
                 Number.isFinite(metadata.svg_width);
 
-            if (!metaResp.ok || !metadataLooksValid) {
+            if (!metaResp?.ok || !metadataLooksValid) {
                 // 404, HTML SPA fallback, or invalid body: use synthetic axes (e.g. rare-only GWAS with no CDN assets).
                 this.svgs = {
                     metadata: this.buildSyntheticManhattanMetadata(),
@@ -316,14 +326,20 @@ export default function trait() {
             this.svgs.full = null;
             this.svgs.chromosomes = {};
 
-            const zipResp = await fetch(svgsUrl);
-            if (!zipResp.ok) {
+            let zip;
+            try {
+                const zipResp = await fetch(svgsUrl);
+                if (!zipResp.ok) {
+                    this.svgAssetsMissing = true;
+                    return;
+                }
+                zip = await JSZip.loadAsync(await zipResp.blob());
+            } catch (error) {
+                // Network failure or unreadable zip: skip the real plots, as when the zip is missing
+                console.warn("Could not load Manhattan SVG zip:", error);
                 this.svgAssetsMissing = true;
                 return;
             }
-
-            const zipBlob = await zipResp.blob();
-            const zip = await JSZip.loadAsync(zipBlob);
 
             for (const [filename, file] of Object.entries(zip.files)) {
                 if (filename.endsWith(".svg")) {
