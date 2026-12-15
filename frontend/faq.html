@@ -75,6 +75,48 @@ gpmappy.search_gpmap('haemoglobin')</code></pre>
                         >
                     </li>
                 </ul>
+                <h2 id="reproducible-results-view">How do I reproduce results from an earlier version of the data?</h2>
+                <p>
+                    The GPMap's data is updated over time as new studies are added, and each update is a new
+                    <b>map version</b>. Coloc group and rare result ids change between map versions, so results can only
+                    be reproduced against the map version they came from.
+                </p>
+                <ul>
+                    <li>
+                        <b>Record the versions behind your results</b>: these return the API version, the map version
+                        and the git SHA of the API build (also shown at
+                        <a href="/api/v1/info/version">/api/v1/info/version</a>).
+                        <pre><code>gpmapr::gpmap_version()   # R
+gpmappy.gpmap_version()   # Python</code></pre>
+                    </li>
+                    <li>
+                        <b>Run an earlier map version on your own machine</b>: the databases of every published map
+                        version can be downloaded, and <code>gpmap_local.sh</code> runs the API, website and Redis
+                        locally with Docker:
+                        <pre><code>curl -O https://raw.githubusercontent.com/MRCIEU/genotype-phenotype-api/main/scripts/gpmap_local.sh
+bash gpmap_local.sh --list
+bash gpmap_local.sh --map-version 1.0.0 --api-version 1.1.0</code></pre>
+                    </li>
+                    <li>
+                        <b>Point the R or Python package at it, and pin the map version</b>, so requests stop if the API
+                        serves a different one:
+                        <pre><code># R
+options(gpmap_url = 'http://localhost:8000', gpmap_map_version = '1.0.0')
+
+# Python
+from gpmappy import GpmapClient
+from gpmappy.config import GpmapConfig
+client = GpmapClient(GpmapConfig(base_url='http://localhost:8000', map_version='1.0.0'))</code></pre>
+                    </li>
+                </ul>
+                <p>
+                    See the
+                    <a href="https://github.com/MRCIEU/genotype-phenotype-api/wiki/Reproducible-Results"
+                        >Reproducible Results wiki page</a
+                    >
+                    for more detail, including what to report in a paper, system requirements and querying the databases
+                    directly.
+                </p>
                 <h2 id="upload-data-view">How do I upload my own data?</h2>
                 <p>
                     You can upload your own GWAS summary statistics to run colocalization and rare variant analysis
