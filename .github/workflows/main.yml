@@ -58,7 +58,8 @@ jobs:
 
     - name: Read the API version
       id: api_version
-      run: echo "version=$(grep -oP 'VERSION: str = "\K[^"]+' app/config.py)" >> $GITHUB_OUTPUT
+      run: |
+        echo "version=$(grep -oP 'VERSION: str = "\K[^"]+' app/config.py)" >> $GITHUB_OUTPUT
 
     - name: Build and push API image
       uses: docker/build-push-action@v2
