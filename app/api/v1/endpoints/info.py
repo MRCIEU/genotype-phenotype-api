@@ -1,7 +1,7 @@
 import traceback
 from fastapi import APIRouter, HTTPException, Request
 
-from app.db.studies_db import StudiesDBClient
+from app.db.studies_db import StudiesDBClient, get_map_version
 from app.models.schemas import (
     ContactRequest,
     GPMapMetadata,
@@ -25,12 +25,16 @@ router = APIRouter()
 @router.get(
     "/version",
     summary="Get API version",
-    description="Returns the current API version string from application configuration.",
+    description=(
+        "Returns the API version, the map version of the data it serves (null for data built before map "
+        "versions were recorded) and the git SHA of the API build."
+    ),
 )
 @time_endpoint
 @limiter.limit(DEFAULT_RATE_LIMIT)
 async def get_version(request: Request):
-    return {"version": settings.VERSION}
+    map_version = await run_sync(get_map_version)
+    return {"version": settings.VERSION, "map_version": map_version, "git_sha": settings.GIT_SHA or None}
 
 
 @router.get(

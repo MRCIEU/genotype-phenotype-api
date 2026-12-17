@@ -15,6 +15,10 @@ RUN pip --disable-pip-version-check --no-cache-dir install -r /tmp/pip-tmp/requi
 
 ENV OPENAPI_URL=/openapi.json
 
+# Reported by /v1/info/version, so the exact image serving a response can be found
+ARG GIT_SHA=""
+ENV GIT_SHA=$GIT_SHA
+
 COPY app /workspace/app
 COPY tests /workspace/tests
 

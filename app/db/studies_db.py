@@ -30,6 +30,16 @@ def get_gpm_db_connection():
     return connection
 
 
+@lru_cache()
+def get_map_version() -> str | None:
+    """The map version (run_pipeline.sh -v) of the studies db, or None for dbs built before it was recorded"""
+    try:
+        row = get_gpm_db_connection().cursor().execute("SELECT map_version FROM gpmap_version LIMIT 1").fetchone()
+    except duckdb.CatalogException:
+        return None
+    return row[0] if row else None
+
+
 class StudiesDBClient:
     def __init__(self):
         self.studies_conn = get_gpm_db_connection().cursor()
