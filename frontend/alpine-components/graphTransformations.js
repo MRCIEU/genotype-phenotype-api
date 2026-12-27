@@ -21,8 +21,9 @@ export default {
     /**
      * If coloc/rare data exists but none pass the default study p-value (5e-8),
      * lower the graph option threshold to 1.5e-4 so something is shown on load.
+     * With force, lower it whenever there is data, even if some passes the default.
      */
-    relaxStudyPValueIfNeeded(colocGroups, rareResults) {
+    relaxStudyPValueIfNeeded(colocGroups, rareResults, { force = false } = {}) {
         const colocs = colocGroups || [];
         const rares = rareResults || [];
         if (colocs.length === 0 && rares.length === 0) return false;
@@ -30,7 +31,7 @@ export default {
         const anyPassDefault = [...colocs, ...rares].some(
             entry => entry.min_p != null && entry.min_p <= DEFAULT_STUDY_P_VALUE
         );
-        if (anyPassDefault) return false;
+        if (anyPassDefault && !force) return false;
 
         const store = Alpine.store("graphOptionStore");
         if (!store) return false;

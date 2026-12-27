@@ -50,7 +50,11 @@ export class ResultsTable extends HTMLElement {
     }
 
     render() {
-        if (!this.data || Object.keys(this.data).length === 0) return;
+        // Clear the table when a filter leaves no groups, rather than keeping the previous one
+        if (!this.data || Object.keys(this.data).length === 0) {
+            this.shadowRoot.innerHTML = "";
+            return;
+        }
 
         const columns = [
             { key: "display_snp", label: "Info" },

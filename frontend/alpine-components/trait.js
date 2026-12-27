@@ -136,7 +136,11 @@ export default function trait() {
                 return c;
             });
             this.data.coloc_groups.sort((a, b) => a.chr > b.chr);
-            graphTransformations.relaxStudyPValueIfNeeded(this.data.coloc_groups, this.data.rare_results);
+            // Uploads start at the loosest study p-value, so all of the upload's results (including rare results,
+            // which are grouped at 1.5e-4) show on load, and the slider narrows them down
+            graphTransformations.relaxStudyPValueIfNeeded(this.data.coloc_groups, this.data.rare_results, {
+                force: this.userUpload,
+            });
         },
 
         filterDataForGraphs() {
@@ -146,17 +150,19 @@ export default function trait() {
 
             // The study p-value applies to this trait: a group passes when the trait's own row passes, and keeps its
             // other traits even when they're weaker. Filtering row by row would drop a strong result whose partner
-            // traits are all weaker, as the group is left with only one trait
-            const isPageTraitRow = row => row.trait_id === this.data.trait.id;
+            // traits are all weaker, as the group is left with only one trait.
+            // An upload's own rows have no trait_id, so they're matched by source + gwas_upload_id
+            const isPageTraitRow = this.userUpload
+                ? row => row.source === "upload" && row.gwas_upload_id === this.data.trait.id
+                : row => row.trait_id === this.data.trait.id;
             const colocTraitMinP = graphTransformations.minPBySnp(this.data.coloc_groups || [], isPageTraitRow);
             const rareTraitMinP = graphTransformations.minPBySnp(this.data.rare_results || [], isPageTraitRow);
 
             this.filteredData.coloc_groups = (this.data.coloc_groups || []).filter(coloc => {
-                if (this.userUpload) return true;
                 let graphOptionFilters =
                     (colocTraitMinP[coloc.display_snp] ?? coloc.min_p) <= graphOptions.pValue &&
                     (graphOptions.includeTrans ? true : coloc.cis_trans !== "trans") &&
-                    (coloc.trait_id === this.data.trait.id ||
+                    (isPageTraitRow(coloc) ||
                         (graphOptions.traitType === "all"
                             ? true
                             : graphOptions.traitType === "molecular"
@@ -168,15 +174,13 @@ export default function trait() {
 
                 let categoryFilters = true;
                 if (selectedCategories.size > 0) {
-                    categoryFilters =
-                        selectedCategories.has(coloc.trait_category) || coloc.trait_id === this.data.trait.id;
+                    categoryFilters = selectedCategories.has(coloc.trait_category) || isPageTraitRow(coloc);
                 }
 
                 return graphOptionFilters && displayFilters && categoryFilters;
             });
 
             this.filteredData.rare = (this.data.rare_results || []).filter(rare => {
-                if (this.userUpload) return true;
                 const graphOptionFilters =
                     (rareTraitMinP[rare.display_snp] ?? rare.min_p) <= graphOptions.pValue &&
                     (graphOptions.includeTrans ? true : rare.cis_trans !== "trans") &&
