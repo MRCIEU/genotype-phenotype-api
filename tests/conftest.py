@@ -1,4 +1,7 @@
 from pathlib import Path
+import hashlib
+import shutil
+import duckdb
 from dotenv import load_dotenv
 import pytest
 from unittest.mock import Mock, patch, AsyncMock
@@ -9,6 +12,12 @@ from unittest.mock import Mock, patch, AsyncMock
 load_dotenv(Path(__file__).resolve().parent.parent / ".env.test", override=True)
 
 from app.models.schemas import Singleton  # noqa: E402
+from app.config import get_settings  # noqa: E402
+from app.db.gwas_db import GwasDBClient  # noqa: E402
+
+TEST_DATA_DIR = Path(__file__).resolve().parent / "test_data"
+# The gwas_upload.db every test starts from. Tests never write to it: each gets a copy (see gwas_upload_db)
+SOURCE_GWAS_UPLOAD_DB_PATH = get_settings().GWAS_UPLOAD_DB_PATH
 
 # Variant variant_id (string key in variant_data) used for coloc_pairs → study_extraction merge tests.
 proxy_variant_id_key_for_coloc_pair_merge = "5553693"
@@ -148,7 +157,50 @@ def mock_redis_cache():
         yield mock_redis_client
 
 
-@pytest.fixture(scope="module", autouse=True)
+def _hash_small_dbs():
+    return {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in TEST_DATA_DIR.glob("*_small.db")}
+
+
+@pytest.fixture(scope="session", autouse=True)
+def small_dbs_are_not_modified():
+    """Fails the run if any test wrote to the test data databases, rather than to its own copy."""
+    before = _hash_small_dbs()
+    yield
+    changed = [name for name, digest in _hash_small_dbs().items() if before.get(name) != digest]
+    assert not changed, f"Tests modified test data databases: {changed}"
+
+
+@pytest.fixture(autouse=True)
+def gwas_upload_db(tmp_path, monkeypatch):
+    """
+    Points the app at a fresh copy of gwas_upload_small.db for every test, so tests can write freely and don't
+    depend on each other. The copy holds one completed dummy upload (see tests/gwas_helpers.py). Yields its path.
+    """
+    db_path = tmp_path / "gwas_upload.db"
+    shutil.copyfile(SOURCE_GWAS_UPLOAD_DB_PATH, db_path)
+    monkeypatch.setattr(get_settings(), "GWAS_UPLOAD_DB_PATH", str(db_path))
+    yield db_path
+
+
+@pytest.fixture
+def empty_gwas_upload_db(gwas_upload_db):
+    """The test's gwas_upload.db with every upload removed, for tests that count uploads across the whole table."""
+    GwasDBClient().delete_all_gwases()
+    return gwas_upload_db
+
+
+@pytest.fixture
+def gwas_upload_db_without_rare_results(gwas_upload_db):
+    """The test's gwas_upload.db without the rare_results table, as databases created before rare results were."""
+    conn = duckdb.connect(str(gwas_upload_db))
+    try:
+        conn.execute("DROP TABLE rare_results")
+    finally:
+        conn.close()
+    return gwas_upload_db
+
+
+@pytest.fixture(autouse=True)
 def mock_email_service():
     """Mock Email Service for all tests - stubs all email operations"""
     mock_email_service_instance = Mock()
@@ -164,7 +216,7 @@ def mock_email_service():
         yield mock_email_service_instance
 
 
-@pytest.fixture(scope="module", autouse=True)
+@pytest.fixture(autouse=True)
 def mock_oci_service():
     """Mock OCI Service for all tests - stubs all OCI Object Storage operations"""
 

@@ -3,127 +3,58 @@ A new upload's PUT can carry `compare_updates`, which replace the results of the
 with in the LD blocks its run covered, so that both sides of a comparison show the same groups.
 """
 
-from os import system
 import json
 import pytest
 from loguru import logger
-from fastapi.testclient import TestClient
-from app.main import app
+from app.config import get_settings
 from app.db.gwas_db import GwasDBClient
 from app.db.studies_db import StudiesDBClient
-from app.models.schemas import GwasStatus, GwasUpload, Variant, convert_duckdb_to_pydantic_model
+from app.models.schemas import GwasStatus, Variant, convert_duckdb_to_pydantic_model
 from app.services.gwas_upload_service import GwasUploadService
+from tests.gwas_helpers import (
+    BLOCK_A,
+    BLOCK_B,
+    DUMMY_GUID,
+    DUMMY_ID,
+    LD_BLOCK_IDS,
+    SNP_A,
+    SNP_B,
+    assert_no_dangling_references,
+    association,
+    client,
+    coloc_group,
+    coloc_pair,
+    extraction,
+    fail_upload,
+    get_upload,
+    post_upload,
+    put_success,
+    rare_extraction,
+    rare_result,
+    stored_rare_results,
+)
+from tests.gwas_helpers import request_data as build_request_data
 
-client = TestClient(app)
-
-BLOCK_A = "EUR/1/21002467-22858108"
-BLOCK_B = "EUR/2/11854723-13483706"
-SNP_A = "1:22365104_A_C"
-SNP_B = "2:11899552_C_T"
 EXISTING_A = "ebi-a-GCST90002369_EUR/1/21002467-22858108_1"
 EXISTING_A_PAIR = "ukb-b-6027_EUR/1/21002467-22858108_2"
 EXISTING_B = "ukb-d-M13-DUPUTRYEN_EUR/2/11854723-13483706_1"
 EXISTING_B_PAIR = "ukb-d-M13-FIBROBLASTIC_EUR/2/11854723-13483706_1"
-LD_BLOCK_IDS = {BLOCK_A: 15, BLOCK_B: 114}
 
 
-# Same hack as test_gwas.py for resetting the database
-@pytest.fixture(scope="module", autouse=True)
-def reset_database():
-    yield
-    system("git checkout tests/test_data/gwas_upload_small.db")
-
-
-@pytest.fixture(scope="module")
+@pytest.fixture
 def request_data():
-    return {
-        "reference_build": "GRCh38",
-        "email": "ae@email.com",
-        "name": "Example Study",
-        "variable_type": "continuous",
-        "is_published": "false",
-        "doi": None,
-        "should_be_added": "false",
-        "sample_size": "23423",
-        "ancestry": "EUR",
-        "p_value_threshold": 1.5e-4,
-        "column_names": {
-            "chr": "CHR",
-            "bp": "BP",
-            "ea": "EA",
-            "oa": "OA",
-            "beta": "BETA",
-            "se": "SE",
-            "p": "P",
-            "eaf": "EAF",
-            "rsid": "RSID",
-        },
-    }
+    return build_request_data()
 
 
 def upload(request_data, mock_redis, compare_with_upload_guids=None, expected_status=200):
     """Uploads a GWAS through the API. Returns (guid, the compare list the upload was queued with)."""
-    data = {**request_data, "compare_with_upload_guids": compare_with_upload_guids}
     mock_redis.lpush.reset_mock()
-    with open("tests/test_data/test_upload.tsv.gz", "rb") as f:
-        response = client.post("/v1/gwas/", data={"request": json.dumps(data)}, files={"file": f})
+    response = post_upload(request_data, compare_with_upload_guids)
     assert response.status_code == expected_status, response.json()
     if expected_status != 200:
         return response
     queued_message = json.loads(mock_redis.lpush.call_args.args[1])
     return response.json()["guid"], queued_message["metadata"]["compare_with_upload_guids"]
-
-
-def fail_upload(guid):
-    """What the worker does when an upload fails, so it no longer counts as in flight."""
-    response = client.put(f"/v1/gwas/{guid}", json={"success": False, "failure_reason": "test", "message": "failed"})
-    assert response.status_code == 200
-    assert get_upload(guid).status == GwasStatus.FAILED
-
-
-def extraction(guid, ld_block, snp):
-    return {
-        "study": guid,
-        "unique_study_id": f"{guid}_{ld_block}_1",
-        "snp": snp,
-        "file": f"/finemapped/{ld_block.replace('/', '_')}_1.tsv.gz",
-        "chr": snp.split(":")[0],
-        "bp": 1000,
-        "min_p": 1e-10,
-        "ld_block": ld_block,
-    }
-
-
-def coloc_group(group_id, unique_study_id, snp, ld_block):
-    return {
-        "coloc_group_id": group_id,
-        "unique_study_id": unique_study_id,
-        "snp": snp,
-        "ld_block": ld_block,
-        "h4_connectedness": 0.9,
-        "h3_connectedness": 0.0,
-    }
-
-
-def coloc_pair(unique_study_id_a, unique_study_id_b, ld_block):
-    return {
-        "unique_study_id_a": unique_study_id_a,
-        "unique_study_id_b": unique_study_id_b,
-        "h3": 0.01,
-        "h4": 0.9,
-        "ld_block": ld_block,
-        "false_positive": False,
-        "false_negative": False,
-        "ignore": False,
-    }
-
-
-def association(study_name, snp, beta=0.1):
-    return {"study_name": study_name, "snp": snp, "beta": beta, "se": 0.02, "p": 1e-10, "eaf": 0.4, "imputed": False}
-
-
-def put_success(guid, payload):
-    return client.put(f"/v1/gwas/{guid}", json={"success": True, "message": "Done", **payload})
 
 
 def first_upload_payload(guid):
@@ -184,10 +115,6 @@ def second_upload_payload(guid, first_guid, compare_ld_blocks=(BLOCK_A,)):
             }
         ],
     }
-
-
-def get_upload(guid) -> GwasUpload:
-    return convert_duckdb_to_pydantic_model(GwasUpload, GwasDBClient().get_gwas_by_guid(guid))
 
 
 def get_variant_id(snp):
@@ -254,7 +181,7 @@ def pair_members(gwas_upload_id):
     return [member for row in snapshot(gwas_upload_id)["pairs"] for member in (row[2], row[4]) if member]
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def first_guid(request_data, mock_redis):
     guid, compare_with_upload_guids = upload(request_data, mock_redis)
     assert compare_with_upload_guids is None
@@ -262,7 +189,7 @@ def first_guid(request_data, mock_redis):
     return guid
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def second_guid(request_data, mock_redis, first_guid):
     guid, compare_with_upload_guids = upload(request_data, mock_redis, [first_guid])
     assert compare_with_upload_guids == [first_guid]
@@ -454,27 +381,6 @@ def completed_pair(request_data, mock_redis, second_payload=None):
     response = put_success(second, payload)
     assert response.status_code == 200, response.json()
     return first, second
-
-
-def assert_no_dangling_references():
-    """Nothing stored points at a study extraction that doesn't exist, or at an upload that was deleted."""
-    conn = GwasDBClient().connect(read_only=True)
-    try:
-        dangling = conn.execute(
-            """
-            SELECT 'coloc_groups' FROM coloc_groups cg WHERE upload_study_extraction_id IS NOT NULL
-              AND NOT EXISTS (SELECT 1 FROM study_extractions se WHERE se.id = cg.upload_study_extraction_id)
-            UNION ALL SELECT 'coloc_pairs a' FROM coloc_pairs cp WHERE upload_study_extraction_a_id IS NOT NULL
-              AND NOT EXISTS (SELECT 1 FROM study_extractions se WHERE se.id = cp.upload_study_extraction_a_id)
-            UNION ALL SELECT 'coloc_pairs b' FROM coloc_pairs cp WHERE upload_study_extraction_b_id IS NOT NULL
-              AND NOT EXISTS (SELECT 1 FROM study_extractions se WHERE se.id = cp.upload_study_extraction_b_id)
-            UNION ALL SELECT 'associations' FROM associations
-              WHERE study_id IN (SELECT id FROM gwas_upload WHERE status = 'deleted')
-            """
-        ).fetchall()
-    finally:
-        conn.close()
-    assert dangling == []
 
 
 # POST: validating and expanding the compare list
@@ -745,3 +651,70 @@ def test_put_with_a_compare_update_missing_its_guid_is_rejected(request_data, mo
     assert response.status_code == 422
     assert get_upload(guid).status == GwasStatus.PROCESSING
     fail_upload(guid)
+
+
+# Comparing with the dummy upload in gwas_upload_small.db, which has real results
+
+
+def dummy_rare_group():
+    """The rows of one of the dummy upload's rare result groups, as the worker sends them in rare_results."""
+    conn = GwasDBClient().connect(read_only=True)
+    try:
+        conn.execute(f"ATTACH IF NOT EXISTS '{get_settings().STUDIES_DB_PATH}' AS studies_db (READ_ONLY)")
+        rows = conn.execute(
+            """SELECT COALESCE(se.unique_study_id, existing_se.unique_study_id), COALESCE(se.study, st.study_name),
+                      va.snp, lb.ld_block, rr.min_p, ga.gene
+               FROM rare_results rr
+               LEFT JOIN study_extractions se ON se.id = rr.upload_study_extraction_id
+               LEFT JOIN studies_db.study_extractions existing_se ON existing_se.id = rr.existing_study_extraction_id
+               LEFT JOIN studies_db.studies st ON st.id = rr.existing_study_id
+               JOIN studies_db.variant_annotations va ON va.id = rr.variant_id
+               JOIN studies_db.ld_blocks lb ON lb.id = rr.ld_block_id
+               LEFT JOIN studies_db.gene_annotations ga ON ga.id = rr.gene_id
+               WHERE rr.gwas_upload_id = ? AND rr.rare_result_group_id =
+                   (SELECT MIN(rare_result_group_id) FROM rare_results WHERE gwas_upload_id = ?)""",
+            [DUMMY_ID, DUMMY_ID],
+        ).fetchall()
+    finally:
+        conn.close()
+    return [
+        rare_result(1, unique_study_id, study, min_p=min_p, gene=gene, ld_block=ld_block, snp=snp)
+        for unique_study_id, study, snp, ld_block, min_p, gene in rows
+    ]
+
+
+def test_compare_with_the_dummy_upload_adds_the_shared_rare_group_to_it(request_data, mock_redis):
+    group = dummy_rare_group()
+    snp, ld_block = group[0]["snp"], group[0]["ld_block"]
+    assert any(row["study"] == f"{DUMMY_GUID}-rare" for row in group)
+    guid, queued_compare_list = upload(request_data, mock_redis, [DUMMY_GUID])
+    assert queued_compare_list == [DUMMY_GUID]
+    shared_group = [rare_result(1, f"{guid}-rare_{ld_block}_1", f"{guid}-rare", snp=snp, ld_block=ld_block), *group]
+    before = stored_rare_results(DUMMY_ID)
+
+    response = put_success(
+        guid,
+        {
+            "study_extractions": [rare_extraction(guid, snp=snp, ld_block=ld_block)],
+            "rare_results": shared_group,
+            "compare_updates": [{"guid": DUMMY_GUID, "ld_blocks": [], "rare_results": shared_group}],
+        },
+    )
+
+    assert response.status_code == 200, response.json()
+    after = stored_rare_results(DUMMY_ID)
+    # The dummy's group at that variant is replaced by the shared one (one row more), and its other groups are kept
+    assert len(after) == len(before) + 1
+    shared_variant_rows = [row for row in after if row[3] == f"{guid}-rare_{ld_block}_1"]
+    assert len(shared_variant_rows) == 1
+    shared_key = (shared_variant_rows[0][4], shared_variant_rows[0][5])
+    assert [row for row in after if (row[4], row[5]) != shared_key] == [
+        row for row in before if (row[4], row[5]) != shared_key
+    ]
+    assert len(stored_rare_results(get_upload(guid).id)) == len(shared_group)
+    assert_no_dangling_references()
+
+    # Deleting the new upload takes it out of the dummy upload's group again
+    assert client.request("DELETE", f"/v1/gwas/{guid}", json={"email": request_data["email"]}).status_code == 200
+    assert len(stored_rare_results(DUMMY_ID)) == len(before)
+    assert_no_dangling_references()
