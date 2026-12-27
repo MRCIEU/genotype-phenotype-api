@@ -510,7 +510,7 @@ class UploadTraitResponse(BaseModel):
     coloc_groups: Optional[List[UploadResultColocGroup]] = None
     coloc_pairs: Optional[List[UploadResultColocPair]] = None
     study_extractions: Optional[List[UploadResultStudyExtraction]] = None
-    rare_results: Optional[List[RareResult]] = None
+    rare_results: Optional[List[UploadResultRareResult]] = None
     associations: Optional[List[UploadResultAssociation]] = None
     queue_position: Optional[int] = None
     queue_status: Optional[str] = None  # "in_progress" | "queued" | None
@@ -565,12 +565,15 @@ class UpdateGwasRequest(BaseModel):
     study_extractions: Optional[List[UpdateGwasStudyExtraction]] = None
     associations: Optional[List[UpdateGwasAssociation]] = None
     compare_updates: Optional[List[UpdateGwasCompareUpdate]] = None
+    rare_results: Optional[List[UpdateGwasRareResult]] = None
 
 
 class UpdateGwasCompareUpdate(BaseModel):
     """
     The results of a compared-with upload (`guid`) in the LD blocks this run covered, which replace what it has stored
     for those blocks. Same columns as the top-level coloc_pairs, coloc_groups and associations.
+    `rare_results` holds every row of the rare result groups that contain the compared upload's rare half,
+    which are added to (or replace the same groups in) its stored rare results.
     """
 
     guid: str
@@ -578,6 +581,7 @@ class UpdateGwasCompareUpdate(BaseModel):
     coloc_pairs: Optional[List[UpdateGwasColocPair]] = None
     coloc_groups: Optional[List[UpdateGwasColocGroup]] = None
     associations: Optional[List[UpdateGwasAssociation]] = None
+    rare_results: Optional[List[UpdateGwasRareResult]] = None
 
 
 class UpdateGwasColocPair(BaseModel):
@@ -598,6 +602,21 @@ class UpdateGwasColocGroup(BaseModel):
     ld_block: str
     h4_connectedness: float
     h3_connectedness: float
+
+
+class UpdateGwasRareResult(BaseModel):
+    """
+    One study in a rare result group. `rare_result_group_id` is only unique within an LD block's results, so a group
+    is keyed by (`ld_block`, `rare_result_group_id`). `study` is an upload's rare half (`{guid}-rare`) or a GP map study.
+    """
+
+    rare_result_group_id: int
+    unique_study_id: str
+    study: str
+    snp: str
+    ld_block: str
+    min_p: float
+    gene: Optional[str] = None
 
 
 class UpdateGwasStudyExtraction(BaseModel):
@@ -695,6 +714,20 @@ class UploadColocGroup(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class UploadRareResult(BaseModel):
+    gwas_upload_id: int
+    rare_result_group_id: int
+    existing_study_id: Optional[int] = None
+    existing_study_extraction_id: Optional[int] = None
+    upload_study_extraction_id: Optional[int] = None
+    variant_id: int
+    ld_block_id: Optional[int] = None
+    gene_id: Optional[int] = None
+    min_p: float
+
+    model_config = {"from_attributes": True}
+
+
 class UploadAssociation(BaseModel):
     gwas_upload_id: int
     variant_id: int
@@ -752,6 +785,19 @@ class UploadResultColocGroup(ColocGroup):
     ancestry: Optional[str] = None
     heritability: Optional[float] = None
     heritability_se: Optional[float] = None
+    source: str
+    gwas_upload_id: Optional[int] = None
+
+
+class UploadResultRareResult(RareResult):
+    """A rare_results row for an upload result, distinguished by `source` and `gwas_upload_id`. Existing rows
+    always have `study_id`, but `study_extraction_id` is null when the GP map study has no study extraction."""
+
+    study_id: Optional[int] = None
+    study_extraction_id: Optional[int] = None
+    ld_block_id: Optional[int] = None
+    unique_study_id: Optional[str] = None
+    study: Optional[str] = None
     source: str
     gwas_upload_id: Optional[int] = None
 

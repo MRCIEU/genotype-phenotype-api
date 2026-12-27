@@ -176,6 +176,7 @@ export default function trait() {
             });
 
             this.filteredData.rare = (this.data.rare_results || []).filter(rare => {
+                if (this.userUpload) return true;
                 const graphOptionFilters =
                     (rareTraitMinP[rare.display_snp] ?? rare.min_p) <= graphOptions.pValue &&
                     (graphOptions.includeTrans ? true : rare.cis_trans !== "trans") &&
@@ -232,10 +233,10 @@ export default function trait() {
          */
         buildSyntheticManhattanMetadata() {
             const meta = structuredClone(defaultManhattanMetadata);
-            // For uploads, fit the y-axis to the upload's own rows only, as coloc_groups also holds the
-            // other studies in each group and their stronger hits would squash the upload's peaks
+            // For uploads, fit the y-axis to the upload's own rows only, as coloc_groups and rare_results also hold
+            // the other studies in each group and their stronger hits would squash the upload's peaks
             const rows = this.userUpload
-                ? (this.data?.coloc_groups ?? []).filter(
+                ? [...(this.data?.coloc_groups ?? []), ...(this.data?.rare_results ?? [])].filter(
                       c => c.source === "upload" && c.gwas_upload_id === this.data.trait.id
                   )
                 : [...(this.data?.coloc_groups ?? []), ...(this.data?.rare_results ?? [])];
@@ -261,7 +262,7 @@ export default function trait() {
         buildSyntheticManhattanSvgs(metadata) {
             // One peak per locus: the upload's own lead SNP
             const peaksBySnp = {};
-            for (const c of this.data?.coloc_groups ?? []) {
+            for (const c of [...(this.data?.coloc_groups ?? []), ...(this.data?.rare_results ?? [])]) {
                 if (c.source !== "upload" || c.gwas_upload_id !== this.data.trait.id) continue;
                 if (c.min_p == null || !(c.min_p >= 0)) continue;
                 const existing = peaksBySnp[c.display_snp];
@@ -582,6 +583,7 @@ export default function trait() {
         },
 
         get doRareResultsExist() {
+            if (this.userUpload) return this.data && (this.data.rare_results || []).length > 0;
             return this.data && this.data.trait.rare_study;
         },
 
@@ -595,18 +597,20 @@ export default function trait() {
                 return true;
             });
 
+            // As in the coloc table, an upload's own rows are matched by source + gwas_upload_id, since a compared
+            // upload can share its name
+            const isPageTraitRow = this.userUpload
+                ? r => r.source === "upload" && r.gwas_upload_id === this.data.trait.id
+                : r => r.trait_name === this.data.trait.trait_name;
+
             if (this.displayFilters.traitName) {
-                const pageTrait = this.userUpload ? this.data.trait.name : this.data.trait.trait_name;
-                tableData = tableData.filter(
-                    r => r.trait_name === this.displayFilters.traitName || r.trait_name === pageTrait
-                );
+                tableData = tableData.filter(r => r.trait_name === this.displayFilters.traitName || isPageTraitRow(r));
             }
 
             if (this.displayFilters.gene) {
                 const filterGene = this.displayFilters.gene;
-                const pageTrait = this.userUpload ? this.data.trait.name : this.data.trait.trait_name;
                 tableData = tableData.filter(
-                    r => r.gene === filterGene || r.situated_gene === filterGene || r.trait_name === pageTrait
+                    r => r.gene === filterGene || r.situated_gene === filterGene || isPageTraitRow(r)
                 );
             }
 

@@ -37,6 +37,11 @@ def create_app() -> FastAPI:
         docs_url="/docs",
         redoc_url="/redoc",
         openapi_url="/openapi.json",
+        # nginx serves the API under /api and strips the prefix, so the docs need to call /api
+        servers=[
+            {"url": "/api", "description": "Production"},
+            {"url": "/", "description": "Local dev on port 8000"},
+        ],
     )
 
     app.add_middleware(SecurityMiddleware)

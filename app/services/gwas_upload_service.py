@@ -15,6 +15,7 @@ from app.models.schemas import (
     UploadStudyExtraction,
     UploadColocGroup,
     UploadColocPair,
+    UploadRareResult,
     StudyExtraction,
     GwasStatus,
     LdBlock,
@@ -26,6 +27,9 @@ from app.logging_config import get_logger
 
 logger = get_logger(__name__)
 settings = get_settings()
+
+# The worker names an upload's rare half (variants with a low EAF) `{guid}-rare`
+RARE_SUFFIX = "-rare"
 
 
 @dataclass
@@ -127,11 +131,11 @@ class GwasUploadService:
             study_id = None
             if existing_study_id is not None:
                 pass  # Association from studies.db - use existing_study_id
-            elif study_name == gwas.guid:
-                study_id = gwas.id  # Association from current gwas upload
+            elif study_name in (gwas.guid, f"{gwas.guid}{RARE_SUFFIX}"):
+                study_id = gwas.id  # Association from current gwas upload (or its rare half)
             else:
-                # Check if study_name is another gwas upload (compare_with)
-                other_gwas_row = self.gwas_upload_db.get_gwas_by_guid(study_name)
+                # Check if study_name is another gwas upload (compare_with), or its rare half
+                other_gwas_row = self.gwas_upload_db.get_gwas_by_guid(study_name.removesuffix(RARE_SUFFIX))
                 if other_gwas_row is None:
                     raise ValueError(f"Study not found for study name: {study_name}")
                 study_id = convert_duckdb_to_pydantic_model(GwasUpload, other_gwas_row).id  # Another gwas upload
@@ -204,6 +208,57 @@ class GwasUploadService:
             )
         return upload_associations
 
+    @staticmethod
+    def _build_upload_rare_results(
+        gwas_upload_id, rare_results, lookup, existing_study_ids, ld_block_map, snp_map, gene_map
+    ):
+        """
+        Rare result rows for an upload. Group ids are only unique within an LD block, so each distinct
+        (ld_block, rare_result_group_id) pair is renumbered from 1. A row is a GP map study's
+        when its study name is in the studies DB, otherwise an upload's rare half. Like coloc groups, a row that
+        resolves to neither, or whose variant isn't in the studies DB, raises.
+        """
+        group_ids = {}
+        upload_rare_results = []
+        for rare in rare_results:
+            snp = snp_map.get(rare.snp)
+            if snp is None:
+                raise ValueError(f"SNP not found for rare result SNP: {rare.snp}")
+            existing_study_id = existing_study_ids.get(rare.study)
+            existing_study_extraction_id = None
+            upload_study_extraction_id = None
+            if existing_study_id is not None:
+                # A GP map rare study only has a study extraction if it had a rare group partner in the last pipeline run
+                existing_extraction = lookup.existing.get(rare.unique_study_id)
+                existing_study_extraction_id = existing_extraction.id if existing_extraction else None
+            else:
+                upload_extraction = lookup.upload.get(rare.unique_study_id) or lookup.other_uploads.get(
+                    rare.unique_study_id
+                )
+                if upload_extraction is None:
+                    raise ValueError(
+                        f"Study not found for rare result study {rare.study} (unique study id: {rare.unique_study_id})"
+                    )
+                upload_study_extraction_id = upload_extraction.id
+
+            group_key = (rare.ld_block, rare.rare_result_group_id)
+            if group_key not in group_ids:
+                group_ids[group_key] = len(group_ids) + 1
+            upload_rare_results.append(
+                UploadRareResult(
+                    gwas_upload_id=gwas_upload_id,
+                    rare_result_group_id=group_ids[group_key],
+                    existing_study_id=existing_study_id,
+                    existing_study_extraction_id=existing_study_extraction_id,
+                    upload_study_extraction_id=upload_study_extraction_id,
+                    variant_id=snp.id,
+                    ld_block_id=ld_block_map.get(rare.ld_block),
+                    gene_id=gene_map.get(rare.gene) if rare.gene else None,
+                    min_p=rare.min_p,
+                )
+            )
+        return upload_rare_results
+
     def update_gwas_success(self, gwas: GwasUpload, update_gwas_request: UpdateGwasRequest):
         """
         Stores a successful run's results for the upload, and applies the compare_updates to the uploads it was
@@ -214,15 +269,20 @@ class GwasUploadService:
         coloc_pairs = update_gwas_request.coloc_pairs or []
         associations = update_gwas_request.associations or []
         study_extractions = update_gwas_request.study_extractions or []
+        rare_results = update_gwas_request.rare_results or []
         compare_updates = self._get_valid_compare_updates(gwas, update_gwas_request.compare_updates or [])
         all_compare_updates = [compare_update for _, compare_update in compare_updates.values()]
 
         # Everything that only reads is done before the write transaction, so the write connection to
         # gwas_upload.db (which blocks other readers and writers) is held for as short a time as possible
+        compare_rare_results = [
+            rare for compare_update in all_compare_updates for rare in compare_update.rare_results or []
+        ]
         ld_blocks = (
             [study.ld_block for study in study_extractions]
             + [coloc.ld_block for coloc in coloc_groups]
             + [pair.ld_block for pair in coloc_pairs]
+            + [rare.ld_block for rare in rare_results + compare_rare_results]
         )
         for compare_update in all_compare_updates:
             ld_blocks += (
@@ -247,6 +307,7 @@ class GwasUploadService:
             | {study.snp for study in study_extractions}
             | {coloc.snp for coloc in compare_groups}
             | {assoc.snp for assoc in compare_associations}
+            | {rare.snp for rare in rare_results + compare_rare_results}
         )
         known_snps = self.studies_db.get_variants_by_snp_strings(known_snps)
         known_snps = convert_duckdb_to_pydantic_model(Variant, known_snps)
@@ -266,6 +327,7 @@ class GwasUploadService:
                 for pair in compare_update.coloc_pairs or []
                 for unique_study_id in (pair.unique_study_id_a, pair.unique_study_id_b)
             }
+            | {rare.unique_study_id for rare in rare_results + compare_rare_results}
         )
 
         # Studies from main studies DB (published/canonical)
@@ -281,6 +343,13 @@ class GwasUploadService:
             UploadStudyExtraction, gwas_upload_study_extractions
         )
         gwas_upload_study_extractions = [s for s in gwas_upload_study_extractions if s is not None]
+
+        existing_study_ids = {
+            study: self.studies_db.get_study_id_by_study_name(study)
+            for study in {rare.study for rare in rare_results + compare_rare_results}
+        }
+        rare_genes = list({rare.gene for rare in rare_results + compare_rare_results if rare.gene})
+        gene_map = dict(self.studies_db.get_gene_ids_by_symbols(rare_genes))
 
         study_ids_by_study_name = self._resolve_association_study_ids(gwas, associations + compare_associations)
         # Associations are by far the largest part of the payload and don't depend on the new study extraction ids
@@ -335,6 +404,15 @@ class GwasUploadService:
             if upload_associations:
                 self.gwas_upload_db.populate_associations(upload_associations, conn=conn)
 
+            if rare_results or compare_rare_results:
+                self.gwas_upload_db.create_rare_results_table(conn)
+                self.gwas_upload_db.populate_rare_results(
+                    self._build_upload_rare_results(
+                        gwas.id, rare_results, lookup, existing_study_ids, ld_block_map, snp_map, gene_map
+                    ),
+                    conn=conn,
+                )
+
             for guid, (compare_gwas, compare_update) in compare_updates.items():
                 self._apply_compare_update(
                     conn,
@@ -345,6 +423,10 @@ class GwasUploadService:
                     ld_block_map,
                     snp_map,
                 )
+                if compare_update.rare_results:
+                    self._apply_compare_rare_results(
+                        conn, compare_gwas, compare_update, lookup, existing_study_ids, ld_block_map, snp_map, gene_map
+                    )
 
             updated_gwas = self.gwas_upload_db.update_gwas_status(
                 gwas.guid, GwasStatus.COMPLETED, message=update_gwas_request.message, conn=conn
@@ -376,6 +458,34 @@ class GwasUploadService:
         db.replace_associations(conn, compare_gwas.id, associations)
         # Variants that were only in the groups just replaced, and are in no group now, no longer have associations
         db.delete_associations_without_coloc_group(conn, compare_gwas.id, replaced_variant_ids)
+
+    def _apply_compare_rare_results(
+        self, conn, compare_gwas, compare_update, lookup, existing_study_ids, ld_block_map, snp_map, gene_map
+    ):
+        """
+        Add the run's rare result groups that contain a compared-with upload's rare half to its rare results. They
+        only cover groups shared with this upload, so rather than replacing whole LD blocks, only the groups at the
+        same (LD block, variant) are replaced.
+        """
+        db = self.gwas_upload_db
+        rare_results = self._build_upload_rare_results(
+            compare_gwas.id,
+            compare_update.rare_results,
+            lookup,
+            existing_study_ids,
+            ld_block_map,
+            snp_map,
+            gene_map,
+        )
+        db.delete_rare_results_at_variants(
+            conn, compare_gwas.id, list(dict.fromkeys((rare.ld_block_id, rare.variant_id) for rare in rare_results))
+        )
+
+        # The incoming group ids are numbered from 1, so shift them past the groups the upload keeps
+        group_id_offset = db.get_max_rare_result_group_id(conn, compare_gwas.id)
+        for rare in rare_results:
+            rare.rare_result_group_id += group_id_offset
+        db.populate_rare_results(rare_results, conn=conn)
 
     def update_gwas_failure(self, gwas: GwasUpload, update_gwas_request: UpdateGwasRequest):
         error_context = {
