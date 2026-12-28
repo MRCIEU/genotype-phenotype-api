@@ -1,8 +1,6 @@
 from datetime import UTC, datetime, timedelta
-from os import system
 
 import duckdb
-import pytest
 from fastapi.testclient import TestClient
 
 from app.config import get_settings
@@ -11,15 +9,7 @@ from app.main import app
 client = TestClient(app)
 
 
-# Sorry for the massive hack for resetting the database, couldn't think of a better way to reset the tests
-@pytest.fixture(scope="module", autouse=True)
-def reset_gwas_upload_db():
-    yield
-    system("git checkout tests/test_data/gwas_upload_small.db")
-
-
-def test_upload_health_includes_upload_status_counts():
-    system("git checkout tests/test_data/gwas_upload_small.db")
+def test_upload_health_includes_upload_status_counts(empty_gwas_upload_db):
     recent = (datetime.now(UTC) - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
     conn = duckdb.connect(get_settings().GWAS_UPLOAD_DB_PATH)
     conn.executemany(
@@ -75,8 +65,7 @@ def test_upload_health_includes_upload_status_counts():
     assert data["redis_not_in_db_processing"] == []
 
 
-def test_upload_health_returns_503_when_processing_stuck_over_24h():
-    system("git checkout tests/test_data/gwas_upload_small.db")
+def test_upload_health_returns_503_when_processing_stuck_over_24h(empty_gwas_upload_db):
     stuck_since = (datetime.now(UTC) - timedelta(hours=25)).strftime("%Y-%m-%d %H:%M:%S")
     conn = duckdb.connect(get_settings().GWAS_UPLOAD_DB_PATH)
     conn.execute(

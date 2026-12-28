@@ -50,7 +50,11 @@ export class ResultsTable extends HTMLElement {
     }
 
     render() {
-        if (!this.data || Object.keys(this.data).length === 0) return;
+        // Clear the table when a filter leaves no groups, rather than keeping the previous one
+        if (!this.data || Object.keys(this.data).length === 0) {
+            this.shadowRoot.innerHTML = "";
+            return;
+        }
 
         const columns = [
             { key: "display_snp", label: "Info" },
@@ -118,7 +122,7 @@ export class ResultsTable extends HTMLElement {
                                             col.key === "trait_name" &&
                                             row.data_type === "Phenotype" &&
                                             row.trait_id &&
-                                            !row.rare_result_group_id
+                                            (!row.rare_result_group_id || row.source === "existing")
                                         ) {
                                             return `<td><a href="trait.html?id=${urlId(row.trait_id)}">${escapeHtml(row.trait_name)}</a></td>`;
                                         } else if (col.key === "min_p") {

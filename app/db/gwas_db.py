@@ -12,6 +12,7 @@ from app.models.schemas import (
     UploadAssociation,
     UploadColocGroup,
     UploadColocPair,
+    UploadRareResult,
     UploadStudyExtraction,
 )
 from app.db.utils import log_performance
@@ -264,6 +265,66 @@ class GwasDBClient:
         return upload_result + existing_result, columns
 
     @log_performance
+    def get_rare_results_by_gwas_upload_id(self, gwas_upload_id: int):
+        """Rare results for an upload result: existing studies and uploads' rare halves in one shape, distinguished by
+        `source` and `gwas_upload_id`. Returns (rows, columns) matching UploadResultRareResult fields."""
+        conn = self.connect(read_only=True)
+        try:
+            with _attach_lock:
+                conn.execute(f"ATTACH IF NOT EXISTS '{settings.STUDIES_DB_PATH}' AS studies_db (READ_ONLY)")
+            cursor = conn.execute(
+                """SELECT
+                    rr.rare_result_group_id as rare_result_group_id,
+                    rr.existing_study_id as study_id,
+                    COALESCE(rr.upload_study_extraction_id, rr.existing_study_extraction_id) as study_extraction_id,
+                    rr.variant_id as variant_id,
+                    rr.gene_id as gene_id,
+                    NULL as situated_gene_id,
+                    rr.ld_block_id as ld_block_id,
+                    studies_db.variant_annotations.chr as chr,
+                    studies_db.variant_annotations.bp as bp,
+                    rr.min_p as min_p,
+                    NULL as cis_trans,
+                    studies_db.variant_annotations.display_snp as display_snp,
+                    studies_db.variant_annotations.rsid as rsid,
+                    studies_db.gene_annotations.gene as gene,
+                    NULL as situated_gene,
+                    studies_db.traits.id as trait_id,
+                    COALESCE(studies_db.traits.trait_name, upload_gwas.name) as trait_name,
+                    studies_db.traits.trait_category as trait_category,
+                    CASE WHEN rr.upload_study_extraction_id IS NOT NULL THEN 'Phenotype'
+                         ELSE studies_db.studies.data_type END as data_type,
+                    studies_db.studies.tissue as tissue,
+                    studies_db.studies.cell_type as cell_type,
+                    studies_db.ld_blocks.ld_block as ld_block,
+                    studies_db.study_sources.id as source_id,
+                    studies_db.study_sources.name as source_name,
+                    studies_db.study_sources.url as source_url,
+                    COALESCE(study_extractions.unique_study_id, existing_extractions.unique_study_id) as unique_study_id,
+                    COALESCE(study_extractions.study, studies_db.studies.study_name) as study,
+                    CASE WHEN rr.upload_study_extraction_id IS NOT NULL THEN 'upload' ELSE 'existing' END as source,
+                    study_extractions.gwas_upload_id as gwas_upload_id
+                FROM rare_results as rr
+                LEFT JOIN study_extractions ON rr.upload_study_extraction_id = study_extractions.id
+                LEFT JOIN gwas_upload as upload_gwas ON study_extractions.gwas_upload_id = upload_gwas.id
+                LEFT JOIN studies_db.studies ON rr.existing_study_id = studies_db.studies.id
+                LEFT JOIN studies_db.study_extractions as existing_extractions
+                    ON rr.existing_study_extraction_id = existing_extractions.id
+                LEFT JOIN studies_db.traits ON studies_db.studies.trait_id = studies_db.traits.id
+                LEFT JOIN studies_db.study_sources ON studies_db.studies.source_id = studies_db.study_sources.id
+                LEFT JOIN studies_db.variant_annotations ON rr.variant_id = studies_db.variant_annotations.id
+                LEFT JOIN studies_db.gene_annotations ON rr.gene_id = studies_db.gene_annotations.id
+                LEFT JOIN studies_db.ld_blocks ON rr.ld_block_id = studies_db.ld_blocks.id
+                WHERE rr.gwas_upload_id = ?""",
+                [gwas_upload_id],
+            )
+            rows = cursor.fetchall()
+            columns = [d[0] for d in cursor.description]
+            return rows, columns
+        finally:
+            conn.close()
+
+    @log_performance
     def get_coloc_pairs_by_gwas_upload_id(self, gwas_upload_id: int):
         """Coloc pairs for an upload result, shaped like UploadResultColocPair: each side's id
         resolves to a study_extractions row of the matching `source`. Returns (rows, columns)."""
@@ -472,6 +533,9 @@ class GwasDBClient:
                 "DELETE FROM coloc_groups WHERE gwas_upload_id = (SELECT id FROM gwas_upload WHERE guid = ?)", [guid]
             )
             conn.execute(
+                "DELETE FROM rare_results WHERE gwas_upload_id = (SELECT id FROM gwas_upload WHERE guid = ?)", [guid]
+            )
+            conn.execute(
                 "DELETE FROM coloc_pairs WHERE gwas_upload_id = (SELECT id FROM gwas_upload WHERE guid = ?)", [guid]
             )
             conn.execute(
@@ -509,6 +573,7 @@ class GwasDBClient:
             if tables:
                 conn.execute("DELETE FROM associations")
             conn.execute("DELETE FROM coloc_groups")
+            conn.execute("DELETE FROM rare_results")
             conn.execute("DELETE FROM coloc_pairs")
             conn.execute("DELETE FROM study_extractions")
             conn.execute("DELETE FROM gwas_upload")
@@ -519,7 +584,7 @@ class GwasDBClient:
     @log_performance
     def delete_uploaded_data_for_gwas_upload_id(self, gwas_upload_id: int, conn=None) -> None:
         """
-        Remove child rows for a GWAS upload (associations, coloc_groups, coloc_pairs,
+        Remove child rows for a GWAS upload (associations, coloc_groups, coloc_pairs, rare_results,
         study_extractions), including rows other uploads hold that point at its study extractions
         (from compare_updates). Does not delete the gwas_upload row. Used before re-applying
         a PUT success, or to recover from a partially applied update.
@@ -529,17 +594,22 @@ class GwasDBClient:
             conn.execute("DELETE FROM associations WHERE gwas_upload_id = ?", [gwas_upload_id])
             conn.execute("DELETE FROM coloc_groups WHERE gwas_upload_id = ?", [gwas_upload_id])
             conn.execute("DELETE FROM coloc_pairs WHERE gwas_upload_id = ?", [gwas_upload_id])
+            conn.execute("DELETE FROM rare_results WHERE gwas_upload_id = ?", [gwas_upload_id])
             conn.execute("DELETE FROM study_extractions WHERE gwas_upload_id = ?", [gwas_upload_id])
 
     @staticmethod
     def _delete_references_from_other_uploads(conn, gwas_upload_id: int) -> None:
         """
-        Other uploads that were compared with this one hold coloc groups, pairs and associations
+        Other uploads that were compared with this one hold coloc groups, pairs, rare results and associations
         that point at this upload's study extractions. Remove them before those extractions go.
         """
         own_extraction_ids = "SELECT id FROM study_extractions WHERE gwas_upload_id = ?"
         conn.execute(
             f"DELETE FROM coloc_groups WHERE gwas_upload_id != ? AND upload_study_extraction_id IN ({own_extraction_ids})",
+            [gwas_upload_id, gwas_upload_id],
+        )
+        conn.execute(
+            f"DELETE FROM rare_results WHERE gwas_upload_id != ? AND upload_study_extraction_id IN ({own_extraction_ids})",
             [gwas_upload_id, gwas_upload_id],
         )
         conn.execute(
@@ -569,6 +639,20 @@ class GwasDBClient:
     def get_max_coloc_group_id(self, conn, gwas_upload_id: int) -> int:
         return conn.execute(
             "SELECT COALESCE(MAX(coloc_group_id), 0) FROM coloc_groups WHERE gwas_upload_id = ?", [gwas_upload_id]
+        ).fetchone()[0]
+
+    def delete_rare_results_at_variants(self, conn, gwas_upload_id: int, ld_block_variant_ids: List[tuple]) -> None:
+        """Delete an upload's rare results in the groups at the given (ld_block_id, variant_id) pairs."""
+        for ld_block_id, variant_id in ld_block_variant_ids:
+            conn.execute(
+                """DELETE FROM rare_results WHERE gwas_upload_id = ?
+                   AND ld_block_id IS NOT DISTINCT FROM ? AND variant_id = ?""",
+                [gwas_upload_id, ld_block_id, variant_id],
+            )
+
+    def get_max_rare_result_group_id(self, conn, gwas_upload_id: int) -> int:
+        return conn.execute(
+            "SELECT COALESCE(MAX(rare_result_group_id), 0) FROM rare_results WHERE gwas_upload_id = ?", [gwas_upload_id]
         ).fetchone()[0]
 
     def replace_associations(self, conn, gwas_upload_id: int, associations: List[UploadAssociation]) -> None:
@@ -620,6 +704,12 @@ class GwasDBClient:
         with self._write_connection(conn) as conn:
             coloc_fields = list(UploadColocGroup.model_fields.keys())
             self._insert_models(conn, "coloc_groups", coloc_fields, colocs)
+
+    @log_performance
+    def populate_rare_results(self, rare_results: List[UploadRareResult], conn=None):
+        with self._write_connection(conn) as conn:
+            rare_result_fields = list(UploadRareResult.model_fields.keys())
+            self._insert_models(conn, "rare_results", rare_result_fields, rare_results)
 
     @log_performance
     def populate_coloc_pairs(self, coloc_pairs: List[UploadColocPair], conn=None):

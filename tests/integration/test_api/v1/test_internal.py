@@ -1,5 +1,4 @@
 import json
-from os import system
 import pytest
 from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
@@ -8,12 +7,6 @@ from app.main import app
 from app.services.gwas_upload_service import GwasUploadService
 
 client = TestClient(app)
-
-
-@pytest.fixture(scope="module", autouse=True)
-def reset_gwas_upload_db():
-    yield
-    system("git checkout tests/test_data/gwas_upload_small.db")
 
 
 @pytest.fixture
@@ -335,13 +328,7 @@ def failed_uploads(mocker):
     queue_guids = {"process_gwas": [guids["queued"]], "process_gwas_in_progress": [guids["in_progress"]]}
     redis_client.get_guids_from_queue.side_effect = lambda queue_name: queue_guids[queue_name]
     mocker.patch("app.api.v1.endpoints.internal.RedisClient", return_value=redis_client)
-    yield guids, redis_client
-
-    conn = GwasDBClient().connect()
-    try:
-        conn.execute("DELETE FROM gwas_upload WHERE guid LIKE 'cleanup-%'")
-    finally:
-        conn.close()
+    return guids, redis_client
 
 
 def test_cleanup_failed_gwas_deletes_old_failed_uploads_that_are_not_in_a_queue(failed_uploads, mock_oci_service):

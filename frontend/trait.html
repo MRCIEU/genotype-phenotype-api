@@ -160,7 +160,7 @@
                 <!-- Graph and options -->
                 <!-- :class rather than x-show, as x-show reveals a frame late and the upload graph would draw at 0 width -->
                 <div class="columns mt-0 mb-0 pb-0" :class="{ 'is-hidden': !showResults }">
-                    <div class="column pb-0 mb-0" :class="userUpload ? 'is-12' : 'is-10'">
+                    <div class="column is-10 pb-0 mb-0">
                         <p
                             class="is-size-7 has-text-grey has-text-centered mb-2"
                             x-show="!userUpload && svgAssetsMissing"
@@ -169,13 +169,13 @@
                             plot below shows colocalisation and rare-variant points on the same genome layout
                         </p>
                         <p class="is-size-7 has-text-grey has-text-centered mb-2" x-show="userUpload">
-                            Peaks are illustrative: each is drawn at the lead SNP p-value of a colocalising locus, not
-                            from the full summary statistics
+                            Peaks are illustrative: each is drawn at the lead SNP p-value of a colocalising or rare
+                            variant locus, not from the full summary statistics
                         </p>
                         <div x-model="initTraitGraph" id="trait-chart"></div>
                     </div>
 
-                    <div class="column is-2" x-show="!userUpload">
+                    <div class="column is-2">
                         <graph-options></graph-options>
                     </div>
                 </div>

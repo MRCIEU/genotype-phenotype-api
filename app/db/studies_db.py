@@ -385,6 +385,15 @@ class StudiesDBClient:
         return self.studies_conn.execute(query).fetchall()
 
     @log_performance
+    def get_gene_ids_by_symbols(self, symbols: List[str]):
+        """Returns (gene, id) rows for the gene_annotations matching the given symbols."""
+        if not symbols:
+            return []
+
+        query = "SELECT gene, id FROM gene_annotations WHERE gene IN (SELECT * FROM UNNEST(?))"
+        return self.studies_conn.execute(query, [symbols]).fetchall()
+
+    @log_performance
     def get_genes_by_gene_ids(self, gene_ids: List[int]):
         if not gene_ids:
             return []

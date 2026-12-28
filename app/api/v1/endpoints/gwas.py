@@ -22,6 +22,7 @@ from app.models.schemas import (
     UploadResultAssociation,
     UploadResultColocGroup,
     UploadResultColocPair,
+    UploadResultRareResult,
     UploadResultStudyExtraction,
     UploadTraitResponse,
     UpdateGwasRequest,
@@ -261,7 +262,9 @@ async def delete_gwas(request: Request, guid: str, delete_gwas_request: DeleteGw
     "/{guid}",
     response_model=UploadTraitResponse,
     summary="Get GWAS upload results",
-    description="Returns processing status and, when complete, coloc groups, coloc pairs, and study extractions.",
+    description=(
+        "Returns processing status and, when complete, coloc groups, coloc pairs, rare results, and study extractions."
+    ),
 )
 @time_endpoint
 @limiter.limit(DEFAULT_RATE_LIMIT)
@@ -301,18 +304,26 @@ async def get_gwas(
                 UploadResultColocPair(**row)
                 for row in convert_duckdb_tuples_to_dicts(coloc_pair_rows, coloc_pair_columns)
             ]
+            rare_result_rows, rare_result_columns = gwas_upload_db.get_rare_results_by_gwas_upload_id(gwas.id)
+            rare_results = [
+                UploadResultRareResult(**row)
+                for row in convert_duckdb_tuples_to_dicts(rare_result_rows, rare_result_columns)
+            ]
 
-            # Collect study_extraction ids referenced by coloc_groups and coloc_pairs, split by
+            # Collect study_extraction ids referenced by coloc_groups, coloc_pairs and rare_results, split by
             # source (covers the current upload, any compare_with uploads, and existing studies)
             upload_extraction_ids = list(
                 {c.study_extraction_id for c in coloc_groups if c.source == "upload"}
                 | {p.study_extraction_a_id for p in coloc_pairs if p.source_a == "upload"}
                 | {p.study_extraction_b_id for p in coloc_pairs if p.source_b == "upload"}
+                | {r.study_extraction_id for r in rare_results if r.source == "upload"}
             )
+            # Existing rare rows have no study extraction when the GP map study had no rare group partner
             existing_extraction_ids = list(
                 {c.study_extraction_id for c in coloc_groups if c.source == "existing"}
                 | {p.study_extraction_a_id for p in coloc_pairs if p.source_a == "existing"}
                 | {p.study_extraction_b_id for p in coloc_pairs if p.source_b == "existing"}
+                | {r.study_extraction_id for r in rare_results if r.source == "existing" and r.study_extraction_id}
             )
 
             existing_extractions = convert_duckdb_to_pydantic_model(
@@ -344,7 +355,7 @@ async def get_gwas(
                 study_extractions=existing_extractions + upload_extractions,
                 coloc_groups=coloc_groups,
                 coloc_pairs=coloc_pairs,
-                rare_results=[],
+                rare_results=rare_results,
                 associations=associations,
             )
 
