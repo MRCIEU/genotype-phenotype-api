@@ -97,14 +97,6 @@ class GwasDBClient:
             conn.close()
 
     @staticmethod
-    def _table_exists(conn, table: str) -> bool:
-        return bool(
-            conn.execute(
-                "SELECT 1 FROM information_schema.tables WHERE table_schema='main' AND table_name = ?", [table]
-            ).fetchone()
-        )
-
-    @staticmethod
     def _insert_models(conn, table: str, fields: list[str], models: list, returning: bool = False) -> list:
         """Insert models in multi-row VALUES chunks. One statement per row is autocommitted individually and
         is far slower, which keeps the write lock on the file held (blocking other workers) for much longer."""
@@ -275,12 +267,9 @@ class GwasDBClient:
     @log_performance
     def get_rare_results_by_gwas_upload_id(self, gwas_upload_id: int):
         """Rare results for an upload result: existing studies and uploads' rare halves in one shape, distinguished by
-        `source` and `gwas_upload_id`. Returns (rows, columns) matching UploadResultRareResult fields, or ([], []) when
-        gwas_upload.db has no rare_results table."""
+        `source` and `gwas_upload_id`. Returns (rows, columns) matching UploadResultRareResult fields."""
         conn = self.connect(read_only=True)
         try:
-            if not self._table_exists(conn, "rare_results"):
-                return [], []
             with _attach_lock:
                 conn.execute(f"ATTACH IF NOT EXISTS '{settings.STUDIES_DB_PATH}' AS studies_db (READ_ONLY)")
             cursor = conn.execute(
@@ -543,11 +532,9 @@ class GwasDBClient:
             conn.execute(
                 "DELETE FROM coloc_groups WHERE gwas_upload_id = (SELECT id FROM gwas_upload WHERE guid = ?)", [guid]
             )
-            if self._table_exists(conn, "rare_results"):
-                conn.execute(
-                    "DELETE FROM rare_results WHERE gwas_upload_id = (SELECT id FROM gwas_upload WHERE guid = ?)",
-                    [guid],
-                )
+            conn.execute(
+                "DELETE FROM rare_results WHERE gwas_upload_id = (SELECT id FROM gwas_upload WHERE guid = ?)", [guid]
+            )
             conn.execute(
                 "DELETE FROM coloc_pairs WHERE gwas_upload_id = (SELECT id FROM gwas_upload WHERE guid = ?)", [guid]
             )
@@ -586,8 +573,7 @@ class GwasDBClient:
             if tables:
                 conn.execute("DELETE FROM associations")
             conn.execute("DELETE FROM coloc_groups")
-            if self._table_exists(conn, "rare_results"):
-                conn.execute("DELETE FROM rare_results")
+            conn.execute("DELETE FROM rare_results")
             conn.execute("DELETE FROM coloc_pairs")
             conn.execute("DELETE FROM study_extractions")
             conn.execute("DELETE FROM gwas_upload")
@@ -608,8 +594,7 @@ class GwasDBClient:
             conn.execute("DELETE FROM associations WHERE gwas_upload_id = ?", [gwas_upload_id])
             conn.execute("DELETE FROM coloc_groups WHERE gwas_upload_id = ?", [gwas_upload_id])
             conn.execute("DELETE FROM coloc_pairs WHERE gwas_upload_id = ?", [gwas_upload_id])
-            if self._table_exists(conn, "rare_results"):
-                conn.execute("DELETE FROM rare_results WHERE gwas_upload_id = ?", [gwas_upload_id])
+            conn.execute("DELETE FROM rare_results WHERE gwas_upload_id = ?", [gwas_upload_id])
             conn.execute("DELETE FROM study_extractions WHERE gwas_upload_id = ?", [gwas_upload_id])
 
     @staticmethod
@@ -623,11 +608,10 @@ class GwasDBClient:
             f"DELETE FROM coloc_groups WHERE gwas_upload_id != ? AND upload_study_extraction_id IN ({own_extraction_ids})",
             [gwas_upload_id, gwas_upload_id],
         )
-        if GwasDBClient._table_exists(conn, "rare_results"):
-            conn.execute(
-                f"DELETE FROM rare_results WHERE gwas_upload_id != ? AND upload_study_extraction_id IN ({own_extraction_ids})",
-                [gwas_upload_id, gwas_upload_id],
-            )
+        conn.execute(
+            f"DELETE FROM rare_results WHERE gwas_upload_id != ? AND upload_study_extraction_id IN ({own_extraction_ids})",
+            [gwas_upload_id, gwas_upload_id],
+        )
         conn.execute(
             f"""DELETE FROM coloc_pairs WHERE gwas_upload_id != ?
                 AND (upload_study_extraction_a_id IN ({own_extraction_ids})

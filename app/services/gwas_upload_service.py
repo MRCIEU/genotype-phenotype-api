@@ -278,8 +278,11 @@ class GwasUploadService:
         compare_rare_results = [
             rare for compare_update in all_compare_updates for rare in compare_update.rare_results or []
         ]
+        compare_study_extractions = [
+            study for compare_update in all_compare_updates for study in compare_update.study_extractions or []
+        ]
         ld_blocks = (
-            [study.ld_block for study in study_extractions]
+            [study.ld_block for study in study_extractions + compare_study_extractions]
             + [coloc.ld_block for coloc in coloc_groups]
             + [pair.ld_block for pair in coloc_pairs]
             + [rare.ld_block for rare in rare_results + compare_rare_results]
@@ -304,7 +307,7 @@ class GwasUploadService:
         ]
         known_snps = list(
             {coloc.snp for coloc in coloc_groups}
-            | {study.snp for study in study_extractions}
+            | {study.snp for study in study_extractions + compare_study_extractions}
             | {coloc.snp for coloc in compare_groups}
             | {assoc.snp for assoc in compare_associations}
             | {rare.snp for rare in rare_results + compare_rare_results}
@@ -328,6 +331,7 @@ class GwasUploadService:
                 for unique_study_id in (pair.unique_study_id_a, pair.unique_study_id_b)
             }
             | {rare.unique_study_id for rare in rare_results + compare_rare_results}
+            | {study.unique_study_id for study in compare_study_extractions}
         )
 
         # Studies from main studies DB (published/canonical)
@@ -388,6 +392,43 @@ class GwasUploadService:
             upload_study_extractions = convert_duckdb_to_pydantic_model(
                 UploadStudyExtraction, inserted_study_extractions
             )
+
+            # A compared upload has no stored extraction for a rare variant that formed no group in its own run.
+            # Added before any rare results are built, as this upload's own rare results can include them too.
+            stored_unique_study_ids = {s.unique_study_id for s in gwas_upload_study_extractions}
+            new_compare_extractions = []
+            for compare_gwas, compare_update in compare_updates.values():
+                for study in compare_update.study_extractions or []:
+                    if study.study != f"{compare_gwas.guid}{RARE_SUFFIX}":
+                        raise ValueError(
+                            f"compare_update for {compare_gwas.guid} has a study extraction of another study: "
+                            f"{study.study}"
+                        )
+                    if study.unique_study_id in stored_unique_study_ids:
+                        continue
+                    stored_unique_study_ids.add(study.unique_study_id)
+                    new_compare_extractions.append(
+                        UploadStudyExtraction(
+                            gwas_upload_id=compare_gwas.id,
+                            snp=study.snp,
+                            unique_study_id=study.unique_study_id,
+                            study=study.study,
+                            file=study.file,
+                            chr=study.chr,
+                            bp=study.bp,
+                            min_p=study.min_p,
+                            ld_block=study.ld_block,
+                            variant_id=snp_map[study.snp].id if study.snp in snp_map else None,
+                            ld_block_id=ld_block_map.get(study.ld_block),
+                        )
+                    )
+            if new_compare_extractions:
+                inserted_compare_extractions = self.gwas_upload_db.populate_study_extractions(
+                    new_compare_extractions, conn=conn
+                )
+                gwas_upload_study_extractions += convert_duckdb_to_pydantic_model(
+                    UploadStudyExtraction, inserted_compare_extractions
+                )
 
             lookup = StudyExtractionLookup(
                 upload={study.unique_study_id: study for study in upload_study_extractions},

@@ -1,12 +1,12 @@
 """
 The worker splits an upload with EAF into a common half (`{guid}`) and a rare half (`{guid}-rare`), and compares the
 rare half per LD block with the GP map's rare studies and the rare halves of compared uploads. Its PUT can carry the
-resulting `rare_results`, top level and in each `compare_updates` entry. A PUT without them must still work, including
-on a gwas_upload.db that has no rare_results table.
+resulting `rare_results`, top level and in each `compare_updates` entry. A PUT without them must still work.
 """
 
 import pytest
 from app.db.gwas_db import GwasDBClient
+from app.models.schemas import UploadStudyExtraction, convert_duckdb_to_pydantic_model
 from tests.gwas_helpers import (
     BLOCK_A,
     BLOCK_B,
@@ -14,6 +14,7 @@ from tests.gwas_helpers import (
     GENE_ID,
     LD_BLOCK_IDS,
     VARIANT_ID_A,
+    assert_no_dangling_references,
     client,
     delete_upload,
     get_upload,
@@ -46,21 +47,11 @@ def put_ok(guid, payload):
     return response
 
 
-def rare_results_table_exists():
-    conn = GwasDBClient().connect(read_only=True)
-    try:
-        return GwasDBClient._table_exists(conn, "rare_results")
-    finally:
-        conn.close()
-
-
-def test_put_and_get_without_rare_results_on_db_without_table(request_data, gwas_upload_db_without_rare_results):
-    assert not rare_results_table_exists()
+def test_put_and_get_without_rare_results(request_data):
     guid = upload_guid(request_data)
 
     put_ok(guid, {"study_extractions": [], "coloc_groups": [], "coloc_pairs": [], "associations": []})
 
-    assert not rare_results_table_exists()
     response = client.get(f"/v1/gwas/{guid}")
     assert response.status_code == 200
     assert response.json()["rare_results"] == []
@@ -222,3 +213,79 @@ def test_compare_update_adds_shared_rare_groups(request_data, first_guid):
     assert delete_upload(second_guid, email=request_data["email"]).status_code == 200
     assert second_unique_study_id not in members(first.id)
     assert stored_rare_results(second.id) == []
+
+
+def compare_with_unstored_rare_extraction(request_data):
+    """A completed upload whose rare hit formed no group in its own run, so its `-rare` extraction isn't stored, and a
+    later upload compared with it that shares the hit. Returns their guids and the second upload's PUT payload."""
+    first_guid = upload_guid(request_data)
+    put_ok(first_guid, {})
+    second_guid = upload_guid(request_data, [first_guid])
+    shared_group = [
+        rare_result(1, f"{second_guid}-rare_{BLOCK_A}_1", f"{second_guid}-rare"),
+        rare_result(1, f"{first_guid}-rare_{BLOCK_A}_1", f"{first_guid}-rare"),
+    ]
+    payload = {
+        "study_extractions": [rare_extraction(second_guid)],
+        "rare_results": shared_group,
+        "compare_updates": [
+            {
+                "guid": first_guid,
+                "ld_blocks": [BLOCK_A],
+                "study_extractions": [rare_extraction(first_guid)],
+                "rare_results": shared_group,
+            }
+        ],
+    }
+    return first_guid, second_guid, payload
+
+
+def study_extraction_unique_study_ids(gwas_upload_id):
+    rows = GwasDBClient().get_study_extractions_by_gwas_upload_id(gwas_upload_id)
+    return [s.unique_study_id for s in convert_duckdb_to_pydantic_model(UploadStudyExtraction, rows)]
+
+
+def test_compare_update_adds_the_compared_uploads_missing_rare_extraction(request_data):
+    first_guid, second_guid, payload = compare_with_unstored_rare_extraction(request_data)
+    first = get_upload(first_guid)
+    second = get_upload(second_guid)
+    expected_members = sorted([f"{first_guid}-rare_{BLOCK_A}_1", f"{second_guid}-rare_{BLOCK_A}_1"])
+
+    put_ok(second_guid, payload)
+
+    assert study_extraction_unique_study_ids(first.id) == [f"{first_guid}-rare_{BLOCK_A}_1"]
+    assert study_extraction_unique_study_ids(second.id) == [f"{second_guid}-rare_{BLOCK_A}_1"]
+    assert sorted(row[3] for row in stored_rare_results(first.id)) == expected_members
+    assert sorted(row[3] for row in stored_rare_results(second.id)) == expected_members
+
+    # Repeating the PUT finds the extraction stored, so doesn't add it again
+    put_ok(second_guid, payload)
+    assert study_extraction_unique_study_ids(first.id) == [f"{first_guid}-rare_{BLOCK_A}_1"]
+    assert sorted(row[3] for row in stored_rare_results(first.id)) == expected_members
+    assert sorted(row[3] for row in stored_rare_results(second.id)) == expected_members
+
+    assert delete_upload(second_guid, email=request_data["email"]).status_code == 200
+    assert_no_dangling_references()
+
+
+def test_compare_rare_results_without_the_compared_uploads_extraction_fail_the_put(request_data):
+    first_guid, second_guid, payload = compare_with_unstored_rare_extraction(request_data)
+    del payload["compare_updates"][0]["study_extractions"]
+
+    response = put_success(second_guid, payload)
+
+    assert response.status_code == 500
+    second = get_upload(second_guid)
+    assert second.status.value == "processing"
+    assert study_extraction_unique_study_ids(second.id) == []
+    assert study_extraction_unique_study_ids(get_upload(first_guid).id) == []
+
+
+def test_compare_update_study_extraction_of_another_study_fails_the_put(request_data):
+    first_guid, second_guid, payload = compare_with_unstored_rare_extraction(request_data)
+    payload["compare_updates"][0]["study_extractions"] = [rare_extraction(second_guid)]
+
+    response = put_success(second_guid, payload)
+
+    assert response.status_code == 500
+    assert study_extraction_unique_study_ids(get_upload(second_guid).id) == []

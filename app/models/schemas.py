@@ -574,6 +574,8 @@ class UpdateGwasCompareUpdate(BaseModel):
     for those blocks. Same columns as the top-level coloc_pairs, coloc_groups and associations.
     `rare_results` holds every row of the rare result groups that contain the compared upload's rare half,
     which are added to (or replace the same groups in) its stored rare results.
+    `study_extractions` holds the compared upload's `{guid}-rare` study extractions for those rare groups, with the same
+    columns as the top-level study_extractions. The ones it doesn't have stored yet are added to it.
     """
 
     guid: str
@@ -582,6 +584,7 @@ class UpdateGwasCompareUpdate(BaseModel):
     coloc_groups: Optional[List[UpdateGwasColocGroup]] = None
     associations: Optional[List[UpdateGwasAssociation]] = None
     rare_results: Optional[List[UpdateGwasRareResult]] = None
+    study_extractions: Optional[List[UpdateGwasStudyExtraction]] = None
 
 
 class UpdateGwasColocPair(BaseModel):

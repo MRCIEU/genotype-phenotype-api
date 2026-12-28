@@ -1,7 +1,6 @@
 from pathlib import Path
 import hashlib
 import shutil
-import duckdb
 from dotenv import load_dotenv
 import pytest
 from unittest.mock import Mock, patch, AsyncMock
@@ -186,17 +185,6 @@ def gwas_upload_db(tmp_path, monkeypatch):
 def empty_gwas_upload_db(gwas_upload_db):
     """The test's gwas_upload.db with every upload removed, for tests that count uploads across the whole table."""
     GwasDBClient().delete_all_gwases()
-    return gwas_upload_db
-
-
-@pytest.fixture
-def gwas_upload_db_without_rare_results(gwas_upload_db):
-    """The test's gwas_upload.db without the rare_results table, as databases created before rare results were."""
-    conn = duckdb.connect(str(gwas_upload_db))
-    try:
-        conn.execute("DROP TABLE rare_results")
-    finally:
-        conn.close()
     return gwas_upload_db
 
 
