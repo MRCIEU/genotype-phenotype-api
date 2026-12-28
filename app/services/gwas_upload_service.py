@@ -405,7 +405,6 @@ class GwasUploadService:
                 self.gwas_upload_db.populate_associations(upload_associations, conn=conn)
 
             if rare_results or compare_rare_results:
-                self.gwas_upload_db.create_rare_results_table(conn)
                 self.gwas_upload_db.populate_rare_results(
                     self._build_upload_rare_results(
                         gwas.id, rare_results, lookup, existing_study_ids, ld_block_map, snp_map, gene_map

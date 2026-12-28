@@ -67,24 +67,6 @@ def test_put_and_get_without_rare_results_on_db_without_table(request_data, gwas
     assert delete_upload(guid, email=request_data["email"]).status_code == 200
 
 
-def test_rare_results_table_is_created_for_the_first_rare_results(request_data, gwas_upload_db_without_rare_results):
-    guid = upload_guid(request_data)
-
-    put_ok(
-        guid,
-        {
-            "study_extractions": [rare_extraction(guid)],
-            "rare_results": [
-                rare_result(1, f"{guid}-rare_{BLOCK_A}_1", f"{guid}-rare"),
-                rare_result(1, EXISTING_UNIQUE_STUDY_ID, EXISTING_STUDY),
-            ],
-        },
-    )
-
-    assert rare_results_table_exists()
-    assert len(stored_rare_results(get_upload(guid).id)) == 2
-
-
 @pytest.fixture
 def first_guid(request_data):
     guid = upload_guid(request_data)

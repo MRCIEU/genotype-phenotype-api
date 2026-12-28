@@ -25,20 +25,6 @@ _attach_lock = threading.Lock()
 
 INSERT_CHUNK_SIZE = 1000
 
-# Same definition as the pipeline's gwas_upload_db$rare_results. A gwas_upload.db created before rare results
-# existed doesn't have the table, so it is created when an upload first has rare results to store.
-CREATE_RARE_RESULTS_TABLE = """CREATE TABLE IF NOT EXISTS rare_results (
-  gwas_upload_id INTEGER,
-  rare_result_group_id INTEGER,
-  existing_study_id INTEGER,
-  existing_study_extraction_id INTEGER,
-  upload_study_extraction_id INTEGER,
-  variant_id INTEGER NOT NULL,
-  ld_block_id INTEGER,
-  gene_id INTEGER,
-  min_p DOUBLE CHECK (min_p BETWEEN 0 AND 1)
-)"""
-
 
 def _log_and_raise_connect_failure(retry_state):
     error = retry_state.outcome.exception()
@@ -734,9 +720,6 @@ class GwasDBClient:
         with self._write_connection(conn) as conn:
             coloc_fields = list(UploadColocGroup.model_fields.keys())
             self._insert_models(conn, "coloc_groups", coloc_fields, colocs)
-
-    def create_rare_results_table(self, conn) -> None:
-        conn.execute(CREATE_RARE_RESULTS_TABLE)
 
     @log_performance
     def populate_rare_results(self, rare_results: List[UploadRareResult], conn=None):
